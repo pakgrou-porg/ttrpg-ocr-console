@@ -44,10 +44,35 @@ import {
   submitLayoutInference,
 } from "./db";
 import { encryptSecret, decryptSecret, storeSecretHint, renderMaskedSecret } from "./crypto";
-import { startJob, retryPageStages, RetryStage, enqueuePageRetry, exportDocumentAsUnsloth, cancelAllActiveJobs, pauseJob, resumeJob } from "./pipeline/runner";
+import {
+  startJob,
+  retryPageStages,
+  RetryStage,
+  enqueuePageRetry,
+  exportDocumentAsUnsloth,
+  exportStageDatasetAsJsonl,
+  PRIMARY_PIPELINE_STAGES,
+  type PrimaryPipelineStage,
+  runDocumentStageJob,
+  cancelAllActiveJobs,
+  pauseJob,
+  resumeJob,
+} from "./pipeline/runner";
 import { assembleDocumentContent } from "./pipeline/contentAssembly";
 import { applyRotationInPlace, cropAndRotateRegion } from "./pipeline/rotationDetection";
 import { getAllCircuitBreakerStates } from "./pipeline/invoke";
+import {
+  hybridArkanumSearch,
+  askTheReferee,
+  generateVoiceOfArkanumLore,
+} from "./pipeline/hybridSearch";
+import { embedDocumentContent } from "./pipeline/embeddings";
+import { backfillAndAdaptCorpus, exportCorpusStageJsonl } from "./pipeline/corpusAdapter";
+import {
+  STAGE_PROFILES,
+  listFleetPresets,
+  buildStageInscriptionPreset,
+} from "./pipeline/stageProfiles";
 import { ENV } from "./_core/env";
 import { FEATURE_AREAS, PROVIDER_TYPES, PIPELINE_STAGES, SUPABASE_CONNECTION_TYPES, SUPABASE_ROLES, SUPABASE_SYNC_MODES, DOCUMENT_STATUSES, OCR_RESULT_STATUSES, HITL_PRIORITIES, HITL_STATUSES, type LlmProvider } from "../drizzle/schema";
 
@@ -576,6 +601,8 @@ export const appRouter = router({
         driveFileId: z.string().max(512).optional(),
         pageOffset: z.number().int().min(0).default(0),
         blockSize: z.number().int().min(1).max(50).default(10),
+        targetStages: z.array(z.enum(PRIMARY_PIPELINE_STAGES)).optional(),
+        stopAfterStage: z.enum(PRIMARY_PIPELINE_STAGES).nullable().optional(),
       }))
       .mutation(async ({ input }) => {
         const id = await createIngestionJob({
@@ -585,6 +612,8 @@ export const appRouter = router({
           driveFileId: input.driveFileId,
           pageOffset: input.pageOffset,
           blockSize: input.blockSize,
+          targetStages: input.targetStages ?? null,
+          stopAfterStage: input.stopAfterStage ?? null,
         } as any);
         startJob(id);
         return { success: true, id };
@@ -632,21 +661,49 @@ export const appRouter = router({
         return { success: true };
       }),
 
-    /** Resume a paused job — creates a new block from where it stopped */
+    /** Resume a paused or stage_held job — continues from where it stopped or advances to the next stage */
     resume: adminProcedure
-      .input(z.object({ id: z.number().int() }))
+      .input(z.object({
+        id: z.number().int(),
+        targetStages: z.array(z.enum(PRIMARY_PIPELINE_STAGES)).optional(),
+        stopAfterStage: z.enum(PRIMARY_PIPELINE_STAGES).nullable().optional(),
+        holdEachStage: z.boolean().optional(),
+      }))
       .mutation(async ({ input }) => {
-        const newJobId = await resumeJob(input.id);
+        const newJobId = await resumeJob(input.id, {
+          targetStages: input.targetStages,
+          stopAfterStage: input.stopAfterStage,
+          holdEachStage: input.holdEachStage,
+        });
         if (newJobId === null)
-          throw new TRPCError({ code: "BAD_REQUEST", message: "Job is not paused." });
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Job is not paused or held at a stage boundary." });
         return { success: true, newJobId };
+      }),
+
+    /** Run or re-run specific stage(s) across an existing document (for stage-by-stage local model runs) */
+    runDocumentStage: adminProcedure
+      .input(z.object({
+        documentId: z.number().int(),
+        targetStages: z.array(z.enum(PRIMARY_PIPELINE_STAGES)).min(1),
+        stopAfterStage: z.enum(PRIMARY_PIPELINE_STAGES).nullable().optional(),
+        blockSize: z.number().int().min(1).max(50).optional(),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        assertDocumentAccess(ctx, await getDocumentById(input.documentId));
+        const newJobId = await runDocumentStageJob({
+          documentId: input.documentId,
+          targetStages: input.targetStages as PrimaryPipelineStage[],
+          stopAfterStage: input.stopAfterStage ?? null,
+          blockSize: input.blockSize,
+        });
+        return { success: true, jobId: newJobId };
       }),
 
     /** Update job status (used by pipeline workers) */
     updateStatus: adminProcedure
       .input(z.object({
         id: z.number().int(),
-        status: z.enum(["queued", "converting", "pass1_ocr", "pass2_ocr", "enriching", "review", "completed", "failed"]).optional(),
+        status: z.enum(["queued", "converting", "pass1_ocr", "pass2_ocr", "enriching", "review", "stage_held", "completed", "failed"]).optional(),
         processedPages: z.number().int().optional(),
         flaggedPages: z.number().int().optional(),
         avgConfidence: z.number().int().optional(),
@@ -2030,6 +2087,27 @@ export const appRouter = router({
         return { jsonl, lineCount: jsonl ? jsonl.split("\n").filter(Boolean).length : 0 };
       }),
 
+    /** Export stage-specific JSONL dataset for tuning specialist models per pipeline stage */
+    exportStageDataset: adminProcedure
+      .input(z.object({
+        documentId: z.number().int(),
+        stage: z.enum(PRIMARY_PIPELINE_STAGES),
+        approvedOnly: z.boolean().default(false),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        assertDocumentAccess(ctx, await getDocumentById(input.documentId));
+        const jsonl = await exportStageDatasetAsJsonl({
+          documentId: input.documentId,
+          stage: input.stage,
+          approvedOnly: input.approvedOnly,
+        });
+        return {
+          jsonl,
+          stage: input.stage,
+          lineCount: jsonl ? jsonl.split("\n").filter(Boolean).length : 0,
+        };
+      }),
+
     /** Add a page to a document (admin only — used by pipeline) */
     addPage: adminProcedure
       .input(z.object({
@@ -2211,7 +2289,7 @@ export const appRouter = router({
     batchRetryStage: protectedProcedure
       .input(z.object({
         pageIds: z.array(z.number().int()).min(1).max(500),
-        stages:  z.array(z.enum(["layout_analysis", "bbox_detection", "ocr_extraction"] as const)).min(1),
+        stages:  z.array(z.enum(PRIMARY_PIPELINE_STAGES)).min(1),
       }))
       .mutation(async ({ ctx, input }) => {
         for (const pageId of input.pageIds) {
@@ -3495,6 +3573,198 @@ export const appRouter = router({
         const model = await setActiveLayoutModel(input.id);
         if (!model) throw new TRPCError({ code: "NOT_FOUND", message: "Layout model not found" });
         return model;
+      }),
+  }),
+
+  // ─── Arkanum (hybrid RAG search, Referee rulings, Voice lore) ────────────────
+  arkanum: router({
+    /** Hybrid (pgvector RRF + tsvector keyword) search over the indexed corpus. */
+    search: protectedProcedure
+      .input(z.object({
+        query: z.string().min(1).max(512),
+        gameSystem: z.string().max(128).optional(),
+        documentType: z.string().max(64).optional(),
+        blockType: z.string().max(64).optional(),
+        limit: z.number().int().min(1).max(50).default(20),
+      }))
+      .query(async ({ input }) => {
+        try {
+          return await hybridArkanumSearch(input);
+        } catch (error: any) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: `The Arkanum could not be consulted: ${error?.message ?? error}`,
+          });
+        }
+      }),
+
+    /** Rules arbitration: retrieves grounding passages, then The Referee issues a cited ruling. */
+    askReferee: protectedProcedure
+      .input(z.object({
+        question: z.string().min(1).max(512),
+        gameSystem: z.string().max(128).optional(),
+        limit: z.number().int().min(1).max(20).default(8),
+      }))
+      .mutation(async ({ input }) => {
+        try {
+          return await askTheReferee(input);
+        } catch (error: any) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: `The Referee is silent: ${error?.message ?? error}`,
+          });
+        }
+      }),
+
+    /** Grounded lore synthesis: Voice of the Arkanum weaves lore from retrieved passages. */
+    generateLore: protectedProcedure
+      .input(z.object({
+        gameSystem: z.string().max(128).optional(),
+        seedTopic: z.string().max(256).optional(),
+        limit: z.number().int().min(1).max(20).default(6),
+      }))
+      .mutation(async ({ input }) => {
+        try {
+          return await generateVoiceOfArkanumLore(input);
+        } catch (error: any) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: `The Voice of the Arkanum is silent: ${error?.message ?? error}`,
+          });
+        }
+      }),
+
+    /** Embed a document's summaries and content blocks into pgvector (admin only). */
+    embedDocument: adminProcedure
+      .input(z.object({
+        documentId: z.number().int(),
+        forceReembed: z.boolean().optional(),
+        batchSize: z.number().int().min(1).max(64).optional(),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        assertDocumentAccess(ctx, await getDocumentById(input.documentId));
+        try {
+          return await embedDocumentContent(input.documentId, {
+            forceReembed: input.forceReembed,
+            batchSize: input.batchSize,
+          });
+        } catch (error: any) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: `Embedding failed: ${error?.message ?? error}`,
+          });
+        }
+      }),
+  }),
+
+  // ─── Corpus Adapter (legacy-record normalization & stage dataset exports) ────
+  corpus: router({
+    /**
+     * Normalize legacy pages/OCR rows into the Phase 3 canonical shapes
+     * (layoutMetadata, contentRegions, continuityFlags, datasetSplit).
+     * Defaults to dryRun=true so the operator previews the diff before mutating.
+     */
+    adaptAndBackfill: adminProcedure
+      .input(z.object({
+        documentIds: z.array(z.number().int()).optional(),
+        dryRun: z.boolean().default(true),
+      }))
+      .mutation(async ({ input }) => {
+        try {
+          return await backfillAndAdaptCorpus(input);
+        } catch (error: any) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: `Corpus backfill failed: ${error?.message ?? error}`,
+          });
+        }
+      }),
+
+    /** Aggregate a per-stage Unsloth/PEFT SFT JSONL export from the adapted corpus. */
+    exportStageDataset: adminProcedure
+      .input(z.object({
+        stage: z.enum(PRIMARY_PIPELINE_STAGES),
+        split: z.enum(["train", "val", "test"]).optional(),
+        documentIds: z.array(z.number().int()).optional(),
+        approvedOnly: z.boolean().default(true),
+      }))
+      .mutation(async ({ input }) => {
+        try {
+          return await exportCorpusStageJsonl(input);
+        } catch (error: any) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: `Stage dataset export failed: ${error?.message ?? error}`,
+          });
+        }
+      }),
+  }),
+
+  // ─── Stage Inscription Fleet Presets (stageProfiles.ts) ──────────────────────
+  inscriptions: router({
+    /** All canonical stage profiles (sampling, models, LoRA adapters) + fleet provider presets. */
+    listProfiles: protectedProcedure.query(() => ({
+      modes: ["local_fleet", "google_hybrid", "tuned_lora"] as const,
+      profiles: Object.values(STAGE_PROFILES).map((p) => ({
+        stage: p.stage,
+        aliases: p.aliases,
+        displayName: p.displayName,
+        description: p.description,
+        phase: p.phase,
+        modality: p.modality,
+        promptName: p.promptName,
+        canonicalPrompt: p.canonicalPrompt,
+        inputImagePolicy: p.inputImagePolicy,
+        recommendedSampling: p.recommendedSampling,
+        recommendedModels: p.recommendedModels,
+      })),
+      fleetPresets: listFleetPresets(),
+    })),
+
+    /**
+     * Apply a stage-profile preset to `stage_inscriptions`, binding provider IDs by
+     * matching preset provider `name`s against existing `llm_providers` rows. Unknown
+     * providers resolve to null (operator forges them in The Artificers first). Seeds
+     * the stage's canonical system prompt only when the prompt name doesn't exist yet.
+     */
+    applyProfilePreset: adminProcedure
+      .input(z.object({
+        stage: z.string().min(1).max(64),
+        mode: z.enum(["local_fleet", "google_hybrid", "tuned_lora"]),
+        dryRun: z.boolean().default(false),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        const providers = await getAllLlmProviders();
+        const providerIdsByName: Record<string, number | undefined> = {};
+        for (const p of providers) providerIdsByName[p.name] = p.id;
+
+        let preset;
+        try {
+          preset = buildStageInscriptionPreset(input.stage, input.mode, { providerIdsByName });
+        } catch (error: any) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: error?.message ?? String(error) });
+        }
+
+        if (input.dryRun) {
+          return { success: true, dryRun: true, applied: false, inscriptionId: null, preset };
+        }
+
+        const existingPrompt = await getSystemPromptByName(preset.promptName);
+        if (!existingPrompt) {
+          const profile = STAGE_PROFILES[preset.canonicalStage];
+          await upsertSystemPrompt(
+            {
+              name: preset.promptName,
+              category: "pipeline",
+              description: `Canonical ${profile.displayName} stage prompt (seeded by fleet preset ${input.mode}).`,
+              promptText: profile.canonicalPrompt,
+            },
+            ctx.user.id,
+          );
+        }
+
+        const id = await upsertStageInscription(preset.inscription);
+        return { success: true, dryRun: false, applied: true, inscriptionId: id, preset };
       }),
   }),
 });

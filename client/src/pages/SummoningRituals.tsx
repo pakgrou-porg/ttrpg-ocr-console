@@ -29,6 +29,7 @@ export default function SummoningRituals() {
   const [localPath, setLocalPath] = useState("");
   const [driveFiles, setDriveFiles] = useState<DriveFile[]>([]);
   const [blockSize, setBlockSize] = useState(10);
+  const [stopAfterStage, setStopAfterStage] = useState<string>("");
   const [lastJobIds, setLastJobIds] = useState<number[]>([]);
 
   // Upload-mode state
@@ -87,6 +88,7 @@ export default function SummoningRituals() {
             storageProvider: "google_drive",
             driveFileId: f.id,
             blockSize,
+            ...(stopAfterStage ? { stopAfterStage: stopAfterStage as any } : {}),
           });
           ids.push(data.id);
         } catch {
@@ -114,6 +116,7 @@ export default function SummoningRituals() {
           const formData = new FormData();
           formData.append("file", file);
           formData.append("gameSystem", effectiveGameSystem);
+          if (stopAfterStage) formData.append("stopAfterStage", stopAfterStage);
           const res = await fetch("/api/upload/ingest", { method: "POST", body: formData });
           if (!res.ok) {
             const err = await res.json().catch(() => ({ error: res.statusText }));
@@ -149,7 +152,13 @@ export default function SummoningRituals() {
         toast({ title: "Path required", description: "Provide a local file path.", variant: "destructive" });
         return;
       }
-      const data = await createJob.mutateAsync({ sourceFile: trimmed, gameSystem: effectiveGameSystem, storageProvider: "local", blockSize });
+      const data = await createJob.mutateAsync({
+        sourceFile: trimmed,
+        gameSystem: effectiveGameSystem,
+        storageProvider: "local",
+        blockSize,
+        ...(stopAfterStage ? { stopAfterStage: stopAfterStage as any } : {}),
+      });
       setLastJobIds([data.id]);
       setLocalPath("");
       toast({ title: "Ritual begun", description: `Job #${data.id} is processing ${blockSize} pages per block, auto-continuing until complete.` });
@@ -255,6 +264,22 @@ export default function SummoningRituals() {
                   {[1, 2, 5, 10].map(n => <option key={n} value={n}>{n} page{n > 1 ? "s" : ""}</option>)}
                 </select>
               </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="stop-after-stage">Stage Gate (Hold &amp; Resume for Local Model Swapping)</Label>
+              <select
+                id="stop-after-stage"
+                value={stopAfterStage}
+                onChange={e => setStopAfterStage(e.target.value)}
+                className="w-full h-10 px-3 rounded-md border border-input bg-background/50 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+              >
+                <option value="">Full Pipeline (Run all stages continuously)</option>
+                <option value="layout_analysis">Hold After Stage 1: Layout Analysis (swap to BBox model next)</option>
+                <option value="bbox_detection">Hold After Stage 2: BBox Detection (swap to OCR model next)</option>
+                <option value="ocr_extraction">Hold After Stage 3: OCR Extraction (swap to Tabular model next)</option>
+                <option value="tabular_extraction">Hold After Stage 4: Tabular Extraction (swap to Break/Summary model next)</option>
+              </select>
             </div>
 
             {/* Input-mode-specific controls */}

@@ -140,6 +140,12 @@ export const ingestionJobs = pgTable("ingestion_jobs", {
   status: varchar("status", { length: 32 }).default("queued").notNull(),
   currentPhase: integer("current_phase").default(1),
   currentStage: varchar("current_stage", { length: 64 }),
+  /** Optional list of pipeline stages to execute for this job (null = full pipeline). */
+  targetStages: jsonb("target_stages").$type<string[]>(),
+  /** Optional stage name after which the job automatically holds (`status = "stage_held"`). */
+  stopAfterStage: varchar("stop_after_stage", { length: 64 }),
+  /** Stage name completed immediately prior to entering `stage_held` status. */
+  heldAtStage: varchar("held_at_stage", { length: 64 }),
   totalPages: integer("total_pages").default(0).notNull(),
   processedPages: integer("processed_pages").default(0).notNull(),
   flaggedPages: integer("flagged_pages").default(0).notNull(),
@@ -484,6 +490,10 @@ export const documentPages = pgTable("document_pages", {
   imageWidth: integer("image_width"),
   imageHeight: integer("image_height"),
   layoutType: varchar("layout_type", { length: 64 }),
+  /** Full structured output from layout_analysis (columns, has_table, has_sidebar, reading_flow_notes, etc.) */
+  layoutMetadata: jsonb("layout_metadata").$type<Record<string, unknown>>(),
+  /** Completed per-page stages for stage-gated hold/resume tracking */
+  stagesCompleted: jsonb("stages_completed").$type<string[]>().default([]),
   contentRegions: jsonb("content_regions").$type<Array<{
     sequence: number;
     type: string;
@@ -494,17 +504,27 @@ export const documentPages = pgTable("document_pages", {
     childImageUrl?: string;
     contentTypeFlags?: string[];
     isMixedBoundary?: boolean;
+    extractedTable?: Record<string, unknown>;
   }>>(),
   continuityFlags: jsonb("continuity_flags").$type<{
     continuesFromPreviousPage: boolean;
     continuesToNextPage: boolean;
     midSentenceBreakAtEnd: boolean;
     sectionContinuesFromPreviousPage: boolean;
+    /** For magazines/periodicals: printed page label where this article jumps to (e.g. "74") */
+    continuesToPrintedPage?: string | null;
+    /** For magazines/periodicals: printed page label this article jumped from (e.g. "18") */
+    continuedFromPrintedPage?: string | null;
+    /** Exact text of the jump notice (e.g. "Continued on page 74") */
+    continuationMarkerText?: string | null;
   }>(),
   structuralBreaks: jsonb("structural_breaks").$type<Array<{
     breakType: "chapter" | "section" | "subsection" | "appendix";
     headingText: string;
     position: number;
+    author?: string | null;
+    isContinuationLanding?: boolean;
+    continuedFromPrintedPage?: string | null;
   }>>(),
   pageJsonOutput: jsonb("page_json_output").$type<Record<string, unknown>>(),
   phaseStatus: varchar("phase_status", { length: 64 }),
@@ -853,6 +873,15 @@ export const contentSummaries = pgTable("content_summaries", {
   endPageId: integer("end_page_id"),
   startPageNumber: integer("start_page_number").notNull(),
   endPageNumber: integer("end_page_number"),
+  /** Discontiguous page intervals for magazine/periodical sections that jump across pages */
+  pageSegments: jsonb("page_segments").$type<Array<{
+    startPageNumber: number;
+    endPageNumber: number;
+    startPageId?: number;
+    endPageId?: number | null;
+    printedStart?: string | null;
+    printedEnd?: string | null;
+  }>>(),
   /** 1–2 sentence summary for vector store metadata (embedding key chunk) */
   shortSummary: text("short_summary"),
   /** Full section summary for Small-to-Big retrieval context */

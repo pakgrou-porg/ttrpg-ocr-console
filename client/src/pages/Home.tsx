@@ -36,7 +36,7 @@ const MODULES = [
     title: "Oversee the Scribes",
     description: "Track ingestion queues, background processes, and the HITL review queue.",
     icon: Activity,
-    href: "/oversee-scribes",
+    href: "/inner-sanctum/oversee-scribes",
   },
   {
     title: "Divination & Omens",

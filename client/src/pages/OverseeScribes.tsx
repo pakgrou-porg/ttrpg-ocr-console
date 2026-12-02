@@ -511,6 +511,14 @@ export default function OverseeScribes() {
     review:            { bg: "bg-orange-500/10",       text: "text-orange-500" },
     hitl_review:       { bg: "bg-orange-500/10",       text: "text-orange-500",  dot: true },
     paused:            { bg: "bg-amber-500/10",        text: "text-amber-500" },
+    stage_held:        { bg: "bg-purple-500/10",       text: "text-purple-400" },
+  };
+
+  const NEXT_STAGE_MAP: Record<string, string> = {
+    layout_analysis: "bbox_detection",
+    bbox_detection: "ocr_extraction",
+    ocr_extraction: "tabular_extraction",
+    tabular_extraction: "content_break_detect",
   };
 
   const getStatusStyle = (s: string) => statusColors[s] ?? statusColors.queued;
@@ -522,16 +530,16 @@ export default function OverseeScribes() {
   // Split jobs into four buckets:
   //   running — actively processing
   //   queued  — waiting for a concurrency slot, FIFO
-  //   paused  — user-paused; resumable
+  //   paused  — user-paused or stage_held; resumable
   //   finished — completed / failed / review
   const { runningJobs, queuedJobs, pausedJobs, finishedJobs } = useMemo(() => {
     const all = (jobs as any[] ?? []);
     return {
-      runningJobs:  all.filter(j => j.status !== "queued" && j.status !== "paused" && !FINISHED_STATUSES.has(j.status))
+      runningJobs:  all.filter(j => j.status !== "queued" && j.status !== "paused" && j.status !== "stage_held" && !FINISHED_STATUSES.has(j.status))
                        .sort((a: any, b: any) => b.id - a.id),
       queuedJobs:   all.filter(j => j.status === "queued")
                        .sort((a: any, b: any) => a.id - b.id),
-      pausedJobs:   all.filter(j => j.status === "paused")
+      pausedJobs:   all.filter(j => j.status === "paused" || j.status === "stage_held")
                        .sort((a: any, b: any) => b.id - a.id),
       finishedJobs: all.filter(j => FINISHED_STATUSES.has(j.status))
                        .sort((a: any, b: any) => b.id - a.id),
@@ -582,7 +590,9 @@ export default function OverseeScribes() {
           <div className="flex items-center gap-1.5 flex-shrink-0">
             <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium ${style.bg} ${style.text} border border-current/20`}>
               {style.dot && <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />}
-              {job.status.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase())}
+              {job.status === "stage_held" && job.heldAtStage
+                ? `Held @ ${job.heldAtStage}`
+                : job.status.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase())}
             </span>
             {job.errorMessage && (
               <button onClick={() => setExpandedJobId(isErrExpanded ? null : job.id)} className="text-red-400 hover:text-red-300">
@@ -623,6 +633,38 @@ export default function OverseeScribes() {
                 title="Resume from where it paused" className="text-muted-foreground hover:text-emerald-400 transition-colors p-1">
                 <Play className="w-3.5 h-3.5" />
               </button>
+            )}
+            {job.status === "stage_held" && (
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs gap-1 border-purple-500/40 text-purple-300 hover:bg-purple-500/15"
+                  disabled={resumeMut.isPending}
+                  title={`Run next stage (${NEXT_STAGE_MAP[job.heldAtStage] ?? "next"}) and hold again`}
+                  onClick={() => resumeMut.mutate({ id: job.id, holdEachStage: true })}
+                >
+                  <Play className="w-3 h-3" />
+                  Next: {(NEXT_STAGE_MAP[job.heldAtStage] ?? "next").replace(/_/g, " ")} (Hold)
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 text-xs gap-1 text-emerald-400 hover:bg-emerald-500/10"
+                  disabled={resumeMut.isPending}
+                  title="Run all remaining stages to completion without holding"
+                  onClick={() => resumeMut.mutate({
+                    id: job.id,
+                    targetStages: ["layout_analysis", "bbox_detection", "ocr_extraction", "tabular_extraction", "content_break_detect"].slice(
+                      Math.max(0, ["layout_analysis", "bbox_detection", "ocr_extraction", "tabular_extraction", "content_break_detect"].indexOf(job.heldAtStage) + 1)
+                    ) as any,
+                    stopAfterStage: null,
+                  })}
+                >
+                  <Play className="w-3 h-3" />
+                  Finish All
+                </Button>
+              </>
             )}
             <button
               onClick={() => { if (confirm(`Purge all pages for JOB-${job.id}?`)) purgeMut.mutate({ id: job.id }); }}

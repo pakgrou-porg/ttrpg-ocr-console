@@ -131,7 +131,15 @@ function cleanModelId(modelId: unknown): string | undefined {
 function providerBaseUrl(provider: any): string {
   const host = provider.baseUrl.replace(/\/$/, "");
   const portStr = provider.port ? `:${provider.port}` : "";
-  const prefix = (provider.apiPrefix ?? "/v1").replace(/\/$/, "");
+  let prefix = (provider.apiPrefix ?? "/v1").replace(/\/$/, "");
+  if (
+    provider.providerType === "google" &&
+    host.includes("generativelanguage.googleapis.com") &&
+    !host.endsWith("/openai") &&
+    (prefix === "/v1" || prefix === "/v1beta")
+  ) {
+    prefix = "/v1beta/openai";
+  }
   return `${host}${portStr}${prefix}`;
 }
 
@@ -178,7 +186,7 @@ async function buildProviderCall(
   messages: any[],
   inscription: { temperature?: number | null; maxTokens?: number | null; llmSettings?: unknown },
   options?: InvokeOptions,
-): Promise<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> {
+): Promise<{ url: string; headers: Record<string, string>; body: Record<string, unknown>; prefillStripped: boolean }> {
   const url = `${providerBaseUrl(provider)}/chat/completions`;
 
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -213,17 +221,28 @@ async function buildProviderCall(
   // the post-processing step already handles prepending "{" to responses that don't start with it.
   // Also covers server-side reasoning models (e.g. nemotron-*-reasoning-*) that don't expose the
   // flag in the request body but still reject assistant prefill with the same error.
+  // Extended thinking / reasoning models and Google Gemini/Gemma / OpenRouter endpoints
+  // are incompatible with a trailing assistant prefill turn (`{"role":"assistant","content":"{"}`).
+  // Strip the trailing assistant prefill for these models/providers; parseJsonResponse and
+  // response_format: json_object handle JSON extraction cleanly without double-brace corruption.
   const modelId = typeof body.model === "string" ? body.model : "";
-  const isThinkingEnabled = "enable_thinking" in body || "thinking" in body
-    || /\breasoning\b/i.test(modelId);
-  if (isThinkingEnabled) {
+  const shouldStripPrefill =
+    "enable_thinking" in body ||
+    "thinking" in body ||
+    "reasoning_effort" in body ||
+    provider.providerType === "google" ||
+    provider.providerType === "openrouter" ||
+    /\b(?:reasoning|gemini|gemma|o1|o3|o4|qwq|deepseek-r1)\b/i.test(modelId);
+  let prefillStripped = false;
+  if (shouldStripPrefill) {
     const msgs = body.messages as any[];
     if (msgs.length > 0 && msgs[msgs.length - 1].role === "assistant" && msgs[msgs.length - 1].content === "{") {
       body.messages = msgs.slice(0, -1);
+      prefillStripped = true;
     }
   }
 
-  return { url, headers, body };
+  return { url, headers, body, prefillStripped };
 }
 
 async function dispatchToProvider(
@@ -235,7 +254,8 @@ async function dispatchToProvider(
   withRetry = true,
   context?: InvokeContext,
 ): Promise<StageInvokeResult> {
-  const { url, headers, body } = await buildProviderCall(provider, messages, inscription, options);
+  const { url, headers, body, prefillStripped: initialPrefillStripped } = await buildProviderCall(provider, messages, inscription, options);
+  let prefillStripped = initialPrefillStripped;
 
   const startMs = Date.now();
   const postChat = (requestBody: Record<string, unknown>) => {
@@ -302,13 +322,14 @@ async function dispatchToProvider(
         logFailure(errMsg);
         throw new Error(errMsg);
       }
-    } else if (res.status === 400 && /enable_thinking/i.test(errText)) {
-      // Reasoning model with server-side thinking enabled rejected the assistant prefill.
-      // Retry without the trailing assistant turn (same recovery the proactive check does).
+    } else if (res.status === 400 && /enable_thinking|assistant|last message|user role|prefill/i.test(errText)) {
+      // Provider rejected the trailing assistant prefill (thinking model or Google Gemini API).
+      // Retry without the trailing assistant turn.
       const msgs = body.messages as any[];
       const lastIsAssistant = msgs.length > 0 && msgs[msgs.length - 1]?.role === "assistant";
       if (lastIsAssistant) {
-        console.warn(`[invoke] ${stage} provider ${provider.name} rejected assistant prefill (thinking model); retrying without it.`);
+        console.warn(`[invoke] ${stage} provider ${provider.name} rejected assistant prefill; retrying without it.`);
+        prefillStripped = true;
         res = await postChat({ ...body, messages: msgs.slice(0, -1) });
         if (!res.ok) {
           const retryText = await res.text().catch(() => "");
@@ -338,7 +359,13 @@ async function dispatchToProvider(
       .map((p: any) => p.text)
       .join("");
 
-  if (options?.prefillJson && !content.trimStart().startsWith("{")) {
+  if (
+    options?.prefillJson &&
+    !prefillStripped &&
+    !content.trimStart().startsWith("{") &&
+    !content.trimStart().startsWith("```") &&
+    !content.trimStart().startsWith("<think>")
+  ) {
     content = "{" + content;
   }
 
@@ -455,6 +482,7 @@ export async function invokeStage(
     messages.push({ role: "assistant", content: "{" });
   }
 
+  const hasImageInput = userContent.some(part => part.type === "image_url");
   const providerOrder = buildProviderOrder(inscription);
   const failures: string[] = [];
   for (const candidate of providerOrder) {
@@ -471,6 +499,13 @@ export async function invokeStage(
     const provider = await getLlmProviderById(candidate.id);
     if (!provider) {
       failures.push(`${candidate.role}: provider ${candidate.id} not found`);
+      continue;
+    }
+
+    if (hasImageInput && provider.supportsVision === false) {
+      const msg = `provider "${provider.displayName ?? provider.name}" (${provider.baseUrl}) is text-only (supportsVision=false) and cannot process image inputs for stage "${stage}"`;
+      failures.push(`${candidate.role}: ${msg}`);
+      console.warn(`[invoke] ${stage} skipping ${candidate.role} ${msg}`);
       continue;
     }
 
@@ -509,8 +544,10 @@ export async function invokeStage(
 
 export function parseJsonResponse(content: string): Record<string, unknown> {
   const cleaned = content
-    .replace(/^```(?:json)?\s*/m, "")
-    .replace(/\s*```\s*$/m, "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim()
+    .replace(/^\{?\s*```(?:json)?\s*/i, "")
+    .replace(/\s*```\s*$/i, "")
     .trim();
 
   try { return JSON.parse(cleaned); } catch {}

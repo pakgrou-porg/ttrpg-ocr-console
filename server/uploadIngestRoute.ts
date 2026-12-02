@@ -110,6 +110,16 @@ router.post(
       await mkdir(UPLOAD_DIR, { recursive: true });
 
       const gameSystem = (req.body.gameSystem as string | undefined)?.trim() || undefined;
+      const stopAfterStage = (req.body.stopAfterStage as string | undefined)?.trim() || null;
+      let targetStages: string[] | null = null;
+      if (typeof req.body.targetStages === "string" && req.body.targetStages.trim()) {
+        try {
+          const parsed = JSON.parse(req.body.targetStages);
+          if (Array.isArray(parsed)) targetStages = parsed.map(String);
+        } catch {
+          targetStages = req.body.targetStages.split(",").map((s: string) => s.trim()).filter(Boolean);
+        }
+      }
 
       // Rename the temp file to a sanitized version of the original name so that
       // the document shows up with a meaningful title in the Chronicles if the
@@ -127,6 +137,8 @@ router.post(
         gameSystem,
         totalPages: 0,
         storageProvider: "local",
+        targetStages,
+        stopAfterStage,
       } as any);
 
       startJob(jobId);

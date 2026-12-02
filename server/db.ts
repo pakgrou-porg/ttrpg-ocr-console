@@ -438,37 +438,46 @@ Output JSON Schema (Text):
     {
       name: "content_break_detect",
       category: "pipeline",
-      description: "Analyzes extracted text for structural breaks and cross-page sentence continuity.",
-      promptText: `Analyze the extracted text array for a single TTRPG page and the look-ahead buffer containing the tail end of the previous page. Identify hierarchical structural breaks and sentence continuity.
+      description: "Analyzes extracted text and block hierarchy for structural breaks, cross-page sentence continuity, and magazine/periodical multi-page jumps.",
+      promptText: `Analyze the extracted block skeleton and text for a single TTRPG page along with the previous page's tail buffer. Identify hierarchical structural breaks, cross-page sentence continuity, and non-contiguous magazine/periodical article jumps ("Continued on page X" / "Continued from page Y").
 
 Domain Rules:
-1. Determine if the first sentence continues a thought from the look-ahead buffer.
+1. Determine if the first sentence continues a thought from the previous page buffer.
 2. Determine if the final sentence on the page is incomplete.
-3. Output must be raw JSON only.
-4. break_type MUST be EXACTLY one of: chapter | section | subsection | appendix
+3. Detect explicit magazine/periodical jump notices (e.g., "Continued on page 74", "Continued from page 18") and record the target/source printed page label.
+4. If a heading on this page is the resumption of an article that jumped from an earlier page, set is_continuation_landing = true and continued_from_printed_page to that earlier printed page label.
+5. Output must be raw JSON only.
+6. break_type MUST be EXACTLY one of: chapter | section | subsection | appendix
    NEVER use: list, table, figure, sidebar, preface, foreword, index, or any other value.
    Lists, tables, figures, and sidebars are content WITHIN sections — not structural breaks.
-   Appendix A/B/C headings → "appendix". Named sub-sections within a chapter → "section" or "subsection".
+   Appendix A/B/C headings → "appendix". Named articles or sub-sections within a chapter/issue → "section" or "subsection".
 
 Output JSON Schema:
 {
   "page_number": "integer",
+  "printed_page_label": "string or null",
   "structural_breaks": [
     {
       "break_type": "enum (chapter | section | subsection | appendix)",
       "heading_text": "string",
-      "position_in_reading_order": "integer"
+      "author": "string or null",
+      "position": "integer",
+      "is_continuation_landing": "boolean",
+      "continued_from_printed_page": "string or null"
     }
   ],
   "continuity": {
     "continues_from_previous_page": "boolean",
     "continues_to_next_page": "boolean",
+    "continues_to_printed_page": "string or null",
+    "continued_from_printed_page": "string or null",
+    "continuation_marker_text": "string or null",
     "mid_sentence_break_at_end": "boolean",
     "section_continues_from_previous_page": "boolean"
   },
   "confidence": "integer (0-100)"
 }`,
-      version: 1,
+      version: 2,
     },
     {
       name: "summarisation",
@@ -713,6 +722,10 @@ export async function getActiveIngestionJobCount(): Promise<number> {
       ne(ingestionJobs.status, "completed"),
       ne(ingestionJobs.status, "failed"),
       ne(ingestionJobs.status, "cancelled"),
+      ne(ingestionJobs.status, "paused"),
+      ne(ingestionJobs.status, "stage_held"),
+      ne(ingestionJobs.status, "review"),
+      ne(ingestionJobs.status, "hitl_review"),
     ));
   return rows.length;
 }
@@ -739,14 +752,15 @@ export async function updateIngestionJobStatus(id: number, updates: Partial<Inse
 
 export async function getIngestionJobStats() {
   const db = await getDb();
-  if (!db) return { total: 0, active: 0, completed: 0, failed: 0, queued: 0, totalPages: 0, processedPages: 0 };
+  if (!db) return { total: 0, active: 0, completed: 0, failed: 0, queued: 0, stageHeld: 0, totalPages: 0, processedPages: 0 };
   const all = await db.select().from(ingestionJobs);
   return {
     total: all.length,
-    active: all.filter(j => !["completed", "failed", "queued", "review", "hitl_review", "paused"].includes(j.status)).length,
+    active: all.filter(j => !["completed", "failed", "queued", "review", "hitl_review", "paused", "stage_held"].includes(j.status)).length,
     completed: all.filter(j => j.status === "completed").length,
     failed: all.filter(j => j.status === "failed").length,
     queued: all.filter(j => j.status === "queued").length,
+    stageHeld: all.filter(j => j.status === "stage_held").length,
     totalPages: all.reduce((sum, j) => sum + j.totalPages, 0),
     processedPages: all.reduce((sum, j) => sum + j.processedPages, 0),
   };
@@ -2036,6 +2050,43 @@ export async function getOcrTextForPageRange(
   .orderBy(asc(documentPages.pageNumber));
 }
 
+export async function getOcrTextForPageSegments(
+  documentId: number,
+  segments: Array<{ startPageNumber: number; endPageNumber: number }>,
+): Promise<Array<{ pageNumber: number; rawText: string | null; markdownText: string | null }>> {
+  if (!segments || segments.length === 0) return [];
+  if (segments.length === 1) {
+    return getOcrTextForPageRange(documentId, segments[0].startPageNumber, segments[0].endPageNumber);
+  }
+  const seen = new Set<number>();
+  const out: Array<{ pageNumber: number; rawText: string | null; markdownText: string | null }> = [];
+  for (const seg of segments) {
+    const rows = await getOcrTextForPageRange(documentId, seg.startPageNumber, seg.endPageNumber);
+    for (const r of rows) {
+      if (!seen.has(r.pageNumber)) {
+        seen.add(r.pageNumber);
+        out.push(r);
+      }
+    }
+  }
+  return out;
+}
+
+function normaliseHeadingForJumpMatch(heading: string | null | undefined): string {
+  if (!heading) return "";
+  return heading
+    .toLowerCase()
+    .replace(/\(?\b(?:continued|cont(?:'d|\.)?)\b.*$/i, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function normalisePrintedPageKey(label: string | null | undefined): string | null {
+  if (!label) return null;
+  const cleaned = String(label).trim().toLowerCase().replace(/^p(?:age|\.)?\s*/i, "");
+  return cleaned && cleaned !== "[unnumbered]" ? cleaned : null;
+}
+
 export async function resolveContentSummaryBoundaries(documentId: number, totalPages: number) {
   const db = await getDb();
   if (!db) return;
@@ -2046,8 +2097,6 @@ export async function resolveContentSummaryBoundaries(documentId: number, totalP
   const LEVEL_DEPTH: Record<string, number> = { chapter: 1, appendix: 1, section: 2, subsection: 3, page: 4 };
 
   // Purge any records with invalid/hallucinated level types (e.g. "list", "table", "figure")
-  // that should never have been persisted.  These were created by LLM responses that violated
-  // the allowed enum; removing them here cleans up both freshly-processed and legacy documents.
   await db.delete(contentSummaries).where(
     and(
       eq(contentSummaries.documentId, documentId),
@@ -2055,41 +2104,214 @@ export async function resolveContentSummaryBoundaries(documentId: number, totalP
     ),
   );
 
+  // Load document pages so we can map printed page labels and detect magazine jumps
+  const pages = await db.select({
+    id: documentPages.id,
+    pageNumber: documentPages.pageNumber,
+    printedPageLabel: documentPages.printedPageLabel,
+    continuityFlags: documentPages.continuityFlags,
+    structuralBreaks: documentPages.structuralBreaks,
+  })
+    .from(documentPages)
+    .where(and(eq(documentPages.documentId, documentId), eq(documentPages.partIndex, 0)))
+    .orderBy(asc(documentPages.pageNumber));
+
+  const printedToPageNum = new Map<string, number>();
+  const pageNumToPrinted = new Map<number, string | null>();
+  const pageNumToId = new Map<number, number>();
+  const pageContinuity = new Map<number, NonNullable<typeof pages[0]["continuityFlags"]>>();
+  const pageBreaks = new Map<number, NonNullable<typeof pages[0]["structuralBreaks"]>>();
+
+  for (const p of pages) {
+    pageNumToId.set(p.pageNumber, p.id);
+    const pKey = normalisePrintedPageKey(p.printedPageLabel);
+    pageNumToPrinted.set(p.pageNumber, pKey);
+    if (pKey && !printedToPageNum.has(pKey)) {
+      printedToPageNum.set(pKey, p.pageNumber);
+    }
+    if (p.continuityFlags) pageContinuity.set(p.pageNumber, p.continuityFlags);
+    if (p.structuralBreaks) pageBreaks.set(p.pageNumber, p.structuralBreaks);
+  }
+
   const all = await db.select().from(contentSummaries)
     .where(eq(contentSummaries.documentId, documentId))
     .orderBy(asc(contentSummaries.startPageNumber), asc(contentSummaries.id));
 
+  // First pass: compute contiguous endPage for each summary row before jump linking
+  const contiguousEndById = new Map<number, number>();
   for (let i = 0; i < all.length; i++) {
     const cur = all[i];
     const curDepth = LEVEL_DEPTH[cur.levelType] ?? 5;
-
-    // End page: next record at same or higher level (lower depth number)
     let endPage = totalPages;
-    let endPageId: number | null = null;
     for (let j = i + 1; j < all.length; j++) {
       const next = all[j];
-      if ((LEVEL_DEPTH[next.levelType] ?? 5) <= curDepth) {
-        endPage = next.startPageNumber - 1;
-        endPageId = null; // we don't have a prior-page id, null is fine
+      if ((LEVEL_DEPTH[next.levelType] ?? 5) <= curDepth && next.startPageNumber > cur.startPageNumber) {
+        endPage = Math.max(cur.startPageNumber, next.startPageNumber - 1);
         break;
       }
     }
+    // Also cap contiguous segment if a page inside [cur.startPageNumber..endPage] explicitly jumps out to a distant page
+    for (let pNum = cur.startPageNumber; pNum <= endPage; pNum++) {
+      const cont = pageContinuity.get(pNum);
+      const jumpTargetKey = normalisePrintedPageKey(cont?.continuesToPrintedPage);
+      if (jumpTargetKey) {
+        const targetPageNum = printedToPageNum.get(jumpTargetKey) ?? Number.parseInt(jumpTargetKey, 10);
+        if (Number.isFinite(targetPageNum) && targetPageNum > pNum + 1) {
+          endPage = pNum;
+          break;
+        }
+      }
+    }
+    contiguousEndById.set(cur.id, endPage);
+  }
 
-    // Parent: nearest preceding record at one level higher
+  // Second pass: link magazine continuation landings into their origin section's pageSegments
+  const absorbedSummaryIds = new Set<number>();
+
+  for (let i = 0; i < all.length; i++) {
+    const cur = all[i];
+    if (absorbedSummaryIds.has(cur.id)) continue;
+
+    const curDepth = LEVEL_DEPTH[cur.levelType] ?? 5;
+    const firstEndPage = contiguousEndById.get(cur.id) ?? totalPages;
+    const segments: Array<{
+      startPageNumber: number;
+      endPageNumber: number;
+      startPageId?: number;
+      endPageId?: number | null;
+      printedStart?: string | null;
+      printedEnd?: string | null;
+    }> = [{
+      startPageNumber: cur.startPageNumber,
+      endPageNumber: firstEndPage,
+      startPageId: cur.startPageId,
+      endPageId: pageNumToId.get(firstEndPage) ?? null,
+      printedStart: pageNumToPrinted.get(cur.startPageNumber) ?? null,
+      printedEnd: pageNumToPrinted.get(firstEndPage) ?? null,
+    }];
+
+    const curHeadingKey = normaliseHeadingForJumpMatch(cur.headingText);
+
+    // Follow chain of jumps if this section jumps to a later page
+    let tailPageNum = firstEndPage;
+    const visitedTargets = new Set<number>([cur.startPageNumber]);
+
+    while (true) {
+      const tailCont = pageContinuity.get(tailPageNum);
+      const jumpTargetKey = normalisePrintedPageKey(tailCont?.continuesToPrintedPage);
+      const tailPrintedKey = pageNumToPrinted.get(tailPageNum) ?? String(tailPageNum);
+
+      // Look for either:
+      // (a) A later summary row that is a continuation landing matching curHeadingKey or continuedFromPrintedPage
+      // (b) A target page resolved directly from continuesToPrintedPage
+      let matchedLandingSummary: (typeof all)[0] | undefined;
+      for (let j = i + 1; j < all.length; j++) {
+        const candidate = all[j];
+        if (absorbedSummaryIds.has(candidate.id) || visitedTargets.has(candidate.startPageNumber)) continue;
+        const candBreaks = pageBreaks.get(candidate.startPageNumber) ?? [];
+        const matchingBreak = candBreaks.find(b =>
+          normaliseHeadingForJumpMatch(b.headingText) === normaliseHeadingForJumpMatch(candidate.headingText)
+        );
+        const fromKey = normalisePrintedPageKey(
+          matchingBreak?.continuedFromPrintedPage
+            ?? pageContinuity.get(candidate.startPageNumber)?.continuedFromPrintedPage,
+        );
+        const isLanding = Boolean(
+          matchingBreak?.isContinuationLanding
+          || /\b(?:continued|cont(?:'d|\.)?)\b/i.test(candidate.headingText ?? "")
+          || (fromKey && (fromKey === tailPrintedKey || fromKey === String(tailPageNum))),
+        );
+        const sameHeading = curHeadingKey.length >= 4
+          && normaliseHeadingForJumpMatch(candidate.headingText) === curHeadingKey;
+
+        if ((isLanding && (sameHeading || fromKey === tailPrintedKey)) || (sameHeading && jumpTargetKey)) {
+          matchedLandingSummary = candidate;
+          break;
+        }
+      }
+
+      if (matchedLandingSummary) {
+        const segStart = matchedLandingSummary.startPageNumber;
+        const segEnd = contiguousEndById.get(matchedLandingSummary.id) ?? segStart;
+        visitedTargets.add(segStart);
+        segments.push({
+          startPageNumber: segStart,
+          endPageNumber: segEnd,
+          startPageId: matchedLandingSummary.startPageId,
+          endPageId: pageNumToId.get(segEnd) ?? null,
+          printedStart: pageNumToPrinted.get(segStart) ?? null,
+          printedEnd: pageNumToPrinted.get(segEnd) ?? null,
+        });
+        if (matchedLandingSummary.summaryStatus === "pending") {
+          absorbedSummaryIds.add(matchedLandingSummary.id);
+        }
+        tailPageNum = segEnd;
+        continue;
+      }
+
+      if (jumpTargetKey) {
+        const resolvedPageNum = printedToPageNum.get(jumpTargetKey) ?? Number.parseInt(jumpTargetKey, 10);
+        if (
+          Number.isFinite(resolvedPageNum)
+          && resolvedPageNum > tailPageNum
+          && resolvedPageNum <= totalPages
+          && !visitedTargets.has(resolvedPageNum)
+        ) {
+          visitedTargets.add(resolvedPageNum);
+          // Determine how many pages the landing segment spans (until next break or jump)
+          let landingEnd = resolvedPageNum;
+          const landingCont = pageContinuity.get(resolvedPageNum);
+          if (landingCont?.continuesToNextPage && resolvedPageNum + 1 <= totalPages) {
+            landingEnd = resolvedPageNum + 1;
+          }
+          segments.push({
+            startPageNumber: resolvedPageNum,
+            endPageNumber: landingEnd,
+            startPageId: pageNumToId.get(resolvedPageNum),
+            endPageId: pageNumToId.get(landingEnd) ?? null,
+            printedStart: pageNumToPrinted.get(resolvedPageNum) ?? jumpTargetKey,
+            printedEnd: pageNumToPrinted.get(landingEnd) ?? jumpTargetKey,
+          });
+          tailPageNum = landingEnd;
+          continue;
+        }
+      }
+
+      break;
+    }
+
+    // Parent: nearest preceding non-absorbed record at one level higher
     let parentId: number | null = null;
     for (let j = i - 1; j >= 0; j--) {
       const prev = all[j];
+      if (absorbedSummaryIds.has(prev.id)) continue;
       if ((LEVEL_DEPTH[prev.levelType] ?? 5) === curDepth - 1) {
         parentId = prev.id;
         break;
       }
     }
 
-    if (cur.endPageNumber !== endPage || cur.parentId !== parentId) {
-      await db.update(contentSummaries)
-        .set({ endPageNumber: endPage, endPageId, parentId, updatedAt: new Date() })
-        .where(eq(contentSummaries.id, cur.id));
-    }
+    const finalEndPage = segments[segments.length - 1].endPageNumber;
+    const finalEndPageId = pageNumToId.get(finalEndPage) ?? null;
+
+    await db.update(contentSummaries)
+      .set({
+        endPageNumber: finalEndPage,
+        endPageId: finalEndPageId,
+        pageSegments: segments,
+        parentId,
+        updatedAt: new Date(),
+      })
+      .where(eq(contentSummaries.id, cur.id));
+  }
+
+  if (absorbedSummaryIds.size > 0) {
+    await db.delete(contentSummaries).where(
+      and(
+        eq(contentSummaries.documentId, documentId),
+        inArray(contentSummaries.id, Array.from(absorbedSummaryIds)),
+      ),
+    );
   }
 }
 

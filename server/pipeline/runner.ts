@@ -22,6 +22,7 @@ import {
   updateContentSummary,
   getPendingSummariesByDocument,
   getOcrTextForPageRange,
+  getOcrTextForPageSegments,
   resolveContentSummaryBoundaries,
 } from "../db";
 import { invokeStage, parseJsonResponse, UserContentPart, InvokeOptions } from "./invoke";
@@ -58,19 +59,21 @@ document_type must be one of: rulebook, sourcebook, adventure, supplement, setti
 Use null for publisher or game_system if not identifiable from the pages.`;
 
 const PROMPT_LAYOUT_ANALYSIS = `You are a document layout classifier for TTRPG publications.
-Examine the page image and classify its layout.
+Examine the full-colour page image and classify its macro layout structure and content indicators.
 ${STRICT_RULES}
 
 Required output schema (fill every field with real values from the page):
-{"layout_type":"…","columns":1,"has_table":false,"has_image_or_art":false,"has_list":false}
+{"layout_type":"…","columns":1,"has_table":false,"has_stat_block":false,"has_sidebar":false,"has_advertisement":false,"has_image_or_art":false,"has_list":false,"reading_flow_notes":null,"confidence":90}
 
-layout_type must be one of: cover, title_page, toc, chapter_header, body_text, stat_block, table, illustration_full, illustration_with_text, index, appendix, mixed
+layout_type must be one of: cover, title_page, toc, chapter_header, body_text, stat_block, table, illustration_full, illustration_with_text, index, appendix, periodical_mixed, mixed
 
 CRITICAL layout type rules:
 - title_page: the page bearing the book/product title, author, publisher, edition, and/or copyright notice — even if it has no other body text
-- toc: a Table of Contents page — a list of chapter/section names paired with page numbers, regardless of column count
+- toc: a Table of Contents page — a list of chapter/section/article names paired with page numbers, regardless of column count
 - cover: the front or back cover image
-- Do NOT use "two_column" or any column count as a layout_type — "columns" is a separate numeric field`;
+- periodical_mixed: a magazine/periodical page mixing multi-column editorial articles with advertisements, callout boxes, or continuation jumps
+- Do NOT use "two_column" or any column count as a layout_type — "columns" is a separate numeric field (1–4)
+- Set has_sidebar: true when a shaded/boxed marginal rules sidebar or callout box interrupts the column flow`;
 
 const PROMPT_COLUMN_LAYOUT_CHECK = `You are determining whether PDF-extracted text comes from a single-column or multi-column page layout.
 You will be shown two text samples from the same page: one read row-by-row (mixing columns onto the same line) and one with each detected column read separately.
@@ -88,6 +91,9 @@ type must be one of: heading, subheading, paragraph, list, sidebar, callout, cap
 bbox values are percentages of the page width/height (0–100). x,y = top-left corner; w,h = width and height.
 confidence: integer 0–100 reflecting certainty about the region type classification.
 Estimate bounding boxes as precisely as possible from the visual layout.
+When LAYOUT ANALYSIS CONTEXT is provided, obey its column count and structural indicators strictly:
+- Do NOT span column-width paragraph/heading boxes across column gutters unless the element genuinely spans multiple columns visually.
+- Isolate sidebars, callouts, stat_blocks, tables, and advertisements as separate regions rather than merging them into body text columns.
 sequence: 1-based reading order. For single-column pages number top-to-bottom. For multi-column pages number all regions in column 1 first (top-to-bottom), then all regions in column 2, and so on — full-width regions (spanning all columns) slot in at their vertical position relative to the columns they interrupt.`;
 
 const PROMPT_OCR_EXTRACTION = `Extract text and tabular data from the provided TTRPG region image into structured JSON. Apply semantic hierarchy and game-specific formatting.
@@ -175,22 +181,26 @@ const FEW_SHOT_OCR: InvokeOptions["fewShotExamples"] = [
   },
 ];
 
-const PROMPT_CONTENT_BREAK_DETECT = `You are a document structure analyser for TTRPG publications.
-Examine the provided page text and determine structural breaks and cross-page sentence continuity.
+const PROMPT_CONTENT_BREAK_DETECT = `You are a document structure analyser for TTRPG publications (rulebooks, adventure modules, and magazines/periodicals).
+Examine the provided structured block skeleton, page text, and previous-page context to determine structural breaks, cross-page sentence continuity, and non-contiguous magazine/periodical article jumps ("Continued on page X" / "Continued from page Y").
 ${STRICT_RULES}
 
 Required output schema:
-{"page_number":1,"structural_breaks":[{"break_type":"chapter","heading_text":"Chapter 3: Combat","position":1}],"continuity":{"continues_from_previous_page":false,"continues_to_next_page":false,"mid_sentence_break_at_end":false,"section_continues_from_previous_page":false},"confidence":89}
+{"page_number":1,"printed_page_label":"18","structural_breaks":[{"break_type":"chapter","heading_text":"Chapter 3: Combat","author":null,"position":1,"is_continuation_landing":false,"continued_from_printed_page":null}],"continuity":{"continues_from_previous_page":false,"continues_to_next_page":false,"continues_to_printed_page":null,"continued_from_printed_page":null,"continuation_marker_text":null,"mid_sentence_break_at_end":false,"section_continues_from_previous_page":false},"confidence":89}
 
 break_type MUST be EXACTLY one of: chapter | section | subsection | appendix
 NEVER output: list, table, figure, sidebar, preface, foreword, index, or any other value.
 Lists, tables, figures, and sidebars are CONTENT within sections — not structural breaks. Do not emit a structural_break for them.
 "Appendix A/B/C" headings → break_type: "appendix"
-Named rule sub-sections (e.g. "Equipment Lists", "Saving Throws") within a chapter → break_type: "section" or "subsection"
+Named articles in magazines or rule sub-sections within a chapter → break_type: "section" or "subsection"
 structural_breaks lists ALL heading transitions on this page — may be empty [].
-position is the 1-based reading-order index where the break occurs.
-continues_from_previous_page: true when the first sentence is clearly a continuation.
-mid_sentence_break_at_end: true when the final sentence is incomplete (cut off at bottom of page).`;
+position is the 1-based reading-order block index where the break occurs.
+is_continuation_landing: true when a heading marks the resumption of a magazine article that jumped from an earlier page (e.g. "Bazaar of the Bizarre (Continued from page 18)").
+continued_from_printed_page: the printed page number string (e.g. "18") when this page or section resumes from a non-adjacent earlier page; otherwise null.
+continues_to_printed_page: the printed page number string (e.g. "74") when an article on this page explicitly jumps to a non-adjacent later page (e.g. "Continued on page 74"); otherwise null.
+continuation_marker_text: the exact jump notice string if present (e.g. "Continued on page 74"), else null.
+continues_from_previous_page: true when the first sentence is a direct continuation from the immediately preceding page.
+mid_sentence_break_at_end: true when the final sentence is incomplete (cut off at bottom of page or before a jump notice).`;
 
 const PROMPT_TABULAR_EXTRACTION = `Perform specialized extraction on a single TTRPG table or stat block region (e.g., multi-row stat blocks, spell lists, merged-cell equipment tables).
 ${STRICT_RULES}
@@ -224,15 +234,15 @@ key_entities: named creatures, NPCs, locations, magic items, or organisations �
 const FEW_SHOT_CONTENT_BREAK: InvokeOptions["fewShotExamples"] = [
   {
     user: "Analyse this page for structural breaks and cross-page continuity. Reply with ONLY a JSON object — start with { and end with }.",
-    assistant: '{"page_number":23,"structural_breaks":[{"break_type":"chapter","heading_text":"Chapter 2: Combat","position":1},{"break_type":"section","heading_text":"Initiative","position":4}],"continuity":{"continues_from_previous_page":false,"continues_to_next_page":false,"mid_sentence_break_at_end":false,"section_continues_from_previous_page":false},"confidence":94}',
+    assistant: '{"page_number":23,"printed_page_label":"21","structural_breaks":[{"break_type":"chapter","heading_text":"Chapter 2: Combat","author":null,"position":1,"is_continuation_landing":false,"continued_from_printed_page":null},{"break_type":"section","heading_text":"Initiative","author":null,"position":4,"is_continuation_landing":false,"continued_from_printed_page":null}],"continuity":{"continues_from_previous_page":false,"continues_to_next_page":false,"continues_to_printed_page":null,"continued_from_printed_page":null,"continuation_marker_text":null,"mid_sentence_break_at_end":false,"section_continues_from_previous_page":false},"confidence":94}',
   },
   {
     user: "Analyse this page for structural breaks and cross-page continuity. Reply with ONLY a JSON object — start with { and end with }.",
-    assistant: '{"page_number":87,"structural_breaks":[],"continuity":{"continues_from_previous_page":true,"continues_to_next_page":true,"mid_sentence_break_at_end":true,"section_continues_from_previous_page":true},"confidence":91}',
+    assistant: '{"page_number":20,"printed_page_label":"18","structural_breaks":[{"break_type":"section","heading_text":"The Ecology of the Beholder","author":"Ed Greenwood","position":1,"is_continuation_landing":false,"continued_from_printed_page":null}],"continuity":{"continues_from_previous_page":false,"continues_to_next_page":false,"continues_to_printed_page":"74","continued_from_printed_page":null,"continuation_marker_text":"Continued on page 74","mid_sentence_break_at_end":true,"section_continues_from_previous_page":false},"confidence":95}',
   },
   {
     user: "Analyse this page for structural breaks and cross-page continuity. Reply with ONLY a JSON object — start with { and end with }.",
-    assistant: '{"page_number":142,"structural_breaks":[{"break_type":"section","heading_text":"Saving Throws","position":3},{"break_type":"subsection","heading_text":"Death Saving Throws","position":8}],"continuity":{"continues_from_previous_page":false,"continues_to_next_page":false,"mid_sentence_break_at_end":false,"section_continues_from_previous_page":false},"confidence":96}',
+    assistant: '{"page_number":76,"printed_page_label":"74","structural_breaks":[{"break_type":"section","heading_text":"The Ecology of the Beholder (Continued)","author":null,"position":1,"is_continuation_landing":true,"continued_from_printed_page":"18"}],"continuity":{"continues_from_previous_page":false,"continues_to_next_page":false,"continues_to_printed_page":null,"continued_from_printed_page":"18","continuation_marker_text":"Continued from page 18","mid_sentence_break_at_end":false,"section_continues_from_previous_page":false},"confidence":96}',
   },
 ];
 
@@ -373,6 +383,41 @@ function stageErrorMessage(err: any): string {
   return (err?.message ?? String(err)).replace(/\s+/g, " ").slice(0, 500);
 }
 
+/** Ordered primary per-page LLM stages that can be stage-gated (held and resumed) */
+export const PRIMARY_PIPELINE_STAGES = [
+  "layout_analysis",
+  "bbox_detection",
+  "ocr_extraction",
+  "tabular_extraction",
+  "content_break_detect",
+] as const;
+
+export type PrimaryPipelineStage = (typeof PRIMARY_PIPELINE_STAGES)[number];
+
+export function resolveActiveStages(
+  targetStages?: string[] | null,
+  stopAfterStage?: string | null,
+): PrimaryPipelineStage[] {
+  let stages: PrimaryPipelineStage[] = Array.isArray(targetStages) && targetStages.length > 0
+    ? PRIMARY_PIPELINE_STAGES.filter(s => targetStages.includes(s))
+    : [...PRIMARY_PIPELINE_STAGES];
+
+  if (stages.length === 0) stages = [...PRIMARY_PIPELINE_STAGES];
+
+  if (stopAfterStage && (PRIMARY_PIPELINE_STAGES as readonly string[]).includes(stopAfterStage)) {
+    const stopIdx = PRIMARY_PIPELINE_STAGES.indexOf(stopAfterStage as PrimaryPipelineStage);
+    stages = stages.filter(s => PRIMARY_PIPELINE_STAGES.indexOf(s) <= stopIdx);
+  }
+  return stages;
+}
+
+export function getNextPrimaryStage(afterStage?: string | null): PrimaryPipelineStage | null {
+  if (!afterStage) return PRIMARY_PIPELINE_STAGES[0];
+  const idx = PRIMARY_PIPELINE_STAGES.indexOf(afterStage as PrimaryPipelineStage);
+  if (idx === -1 || idx + 1 >= PRIMARY_PIPELINE_STAGES.length) return null;
+  return PRIMARY_PIPELINE_STAGES[idx + 1];
+}
+
 const LAYOUT_TYPES = new Set([
   "cover",
   "title_page",
@@ -385,6 +430,7 @@ const LAYOUT_TYPES = new Set([
   "illustration_with_text",
   "index",
   "appendix",
+  "periodical_mixed",
   "mixed",
 ]);
 
@@ -398,7 +444,10 @@ const LAYOUT_TYPE_ALIASES: Record<string, string> = {
   table_of_contents: "toc",
   title: "title_page",
   full_page_art: "illustration_full",
+  full_page_image: "illustration_full",
+  table_dominant: "table",
   illustration: "illustration_with_text",
+  unknown: "mixed",
 };
 
 /** Canonical region types. These are the only values stored in contentRegions.type. */
@@ -446,7 +495,8 @@ function validateLayoutData(data: Record<string, unknown>): Record<string, unkno
     throw new Error(`Invalid layout_analysis response: unsupported layout_type "${rawType || "<missing>"}"`);
   }
 
-  const rawColumns = Number(data.columns ?? 1);
+  const impliedCols = rawType === "two_column" ? 2 : rawType === "three_column" ? 3 : 1;
+  const rawColumns = Number(data.columns ?? impliedCols);
   const columns = Number.isFinite(rawColumns)
     ? Math.max(1, Math.min(4, Math.round(rawColumns)))
     : 1;
@@ -455,10 +505,192 @@ function validateLayoutData(data: Record<string, unknown>): Record<string, unkno
     ...data,
     layout_type: layoutType,
     columns,
-    has_table: data.has_table === true,
-    has_image_or_art: data.has_image_or_art === true,
+    has_table: data.has_table === true || layoutType === "table",
+    has_stat_block: data.has_stat_block === true || layoutType === "stat_block",
+    has_sidebar: data.has_sidebar === true,
+    has_advertisement: data.has_advertisement === true,
+    has_image_or_art: data.has_image_or_art === true || layoutType === "illustration_full" || layoutType === "illustration_with_text",
     has_list: data.has_list === true,
+    reading_flow_notes: typeof data.reading_flow_notes === "string" ? data.reading_flow_notes : (typeof data.notes === "string" ? data.notes : null),
   };
+}
+
+/**
+ * Build the structured context string passed from serial `layout_analysis` into `bbox_detection`.
+ */
+function buildLayoutContextForBbox(
+  layoutData: Record<string, unknown>,
+  detectedDocColumns = 1,
+): string | undefined {
+  const layoutType = typeof layoutData.layout_type === "string" ? layoutData.layout_type : null;
+  const cols = typeof layoutData.columns === "number" ? layoutData.columns : detectedDocColumns;
+  if (!layoutType && cols <= 1) return undefined;
+
+  const flags: string[] = [];
+  if (layoutData.has_table) flags.push("table present");
+  if (layoutData.has_stat_block) flags.push("stat_block present");
+  if (layoutData.has_sidebar) flags.push("sidebar/callout box present");
+  if (layoutData.has_advertisement) flags.push("advertisement region present");
+  if (layoutData.has_image_or_art) flags.push("illustration/artwork present");
+  if (layoutData.has_list) flags.push("list present");
+
+  const lines: string[] = [
+    "--- LAYOUT ANALYSIS CONTEXT (serial Stage 1 output) ---",
+    `layout_type: ${layoutType ?? "body_text"}`,
+    `columns: ${cols}`,
+  ];
+  if (flags.length > 0) lines.push(`detected_elements: ${flags.join(", ")}`);
+  if (typeof layoutData.reading_flow_notes === "string" && layoutData.reading_flow_notes.trim()) {
+    lines.push(`reading_flow_notes: ${layoutData.reading_flow_notes.trim()}`);
+  }
+  if (cols >= 2) {
+    lines.push(`IMPORTANT: This page has ${cols} vertical columns. Number regions top-to-bottom within Column 1 first, then Column 2${cols >= 3 ? ", then Column 3" : ""}. Do not stretch single-column regions across column gutters.`);
+  }
+  lines.push("--- END LAYOUT ANALYSIS CONTEXT ---");
+  return lines.join("\n");
+}
+
+/**
+ * Deterministic regex scan for magazine/periodical jump markers ("Continued on page 74", "Continued from page 18").
+ */
+function detectMagazineJumpMarkers(text: string): {
+  continuesToPrintedPage: string | null;
+  continuedFromPrintedPage: string | null;
+  continuationMarkerText: string | null;
+} {
+  if (!text) {
+    return { continuesToPrintedPage: null, continuedFromPrintedPage: null, continuationMarkerText: null };
+  }
+  const toMatch = text.match(/[\[(]?\b(?:continued|cont(?:'d|\.)?)\s+(?:on|to)\s+(?:page|p\.?)\s*([0-9ivxlcdm]+)\b[\])]?/i)
+    ?? text.match(/\bsee\s+page\s+([0-9ivxlcdm]+)\s+for\s+continuation\b/i);
+  const fromMatch = text.match(/[\[(]?\b(?:continued|cont(?:'d|\.)?)\s+from\s+(?:page|p\.?)\s*([0-9ivxlcdm]+)\b[\])]?/i);
+
+  return {
+    continuesToPrintedPage: toMatch ? toMatch[1] : null,
+    continuedFromPrintedPage: fromMatch ? fromMatch[1] : null,
+    continuationMarkerText: (toMatch?.[0] ?? fromMatch?.[0] ?? null)?.trim() ?? null,
+  };
+}
+
+/**
+ * Build rich structured context for `content_break_detect` including block types,
+ * running headers/footers, heading hierarchy, bounding-box heights, and detected magazine jump markers.
+ */
+function buildContentBreakInput(params: {
+  pageNum: number;
+  printedPageLabel: string | null;
+  documentTitle?: string | null;
+  documentType?: string | null;
+  prevRawText: string | null;
+  currentRawText: string;
+  structuredData: Record<string, unknown> | null;
+  regions: any[];
+  nativeText: string | null;
+  runningContext: { chapter: string | null; section: string | null; subsection: string | null };
+  prevEnvelope?: { runningHeader: string | null; runningFooter: string | null };
+  currentEnvelope?: { runningHeader: string | null; runningFooter: string | null };
+}): { text: string; jumpHints: ReturnType<typeof detectMagazineJumpMarkers> } {
+  const {
+    pageNum, printedPageLabel, documentTitle, documentType,
+    prevRawText, currentRawText, structuredData, regions, nativeText, runningContext,
+    prevEnvelope, currentEnvelope,
+  } = params;
+
+  const combinedForJumpScan = [
+    currentRawText,
+    currentEnvelope?.runningHeader ?? "",
+    currentEnvelope?.runningFooter ?? "",
+    nativeText ?? "",
+  ].join("\n");
+  const jumpHints = detectMagazineJumpMarkers(combinedForJumpScan);
+
+  const parts: string[] = [];
+  parts.push(
+    `Document: ${documentTitle ?? "Unknown"} (type: ${documentType ?? "unknown"}) | ` +
+    `PDF Page: ${pageNum} | Printed Page Label: ${printedPageLabel ?? "[unnumbered]"}`,
+  );
+
+  if (
+    prevEnvelope?.runningHeader || prevEnvelope?.runningFooter ||
+    currentEnvelope?.runningHeader || currentEnvelope?.runningFooter
+  ) {
+    const envLines: string[] = ["Page Envelope Context (Running Headers & Footers across page boundary):"];
+    if (prevEnvelope?.runningHeader || prevEnvelope?.runningFooter) {
+      envLines.push(
+        `  Previous Page (${pageNum - 1}): header=${prevEnvelope.runningHeader ? `"${prevEnvelope.runningHeader}"` : "none"} | footer=${prevEnvelope.runningFooter ? `"${prevEnvelope.runningFooter}"` : "none"}`,
+      );
+    }
+    if (currentEnvelope?.runningHeader || currentEnvelope?.runningFooter) {
+      envLines.push(
+        `  Current Page (${pageNum}): header=${currentEnvelope.runningHeader ? `"${currentEnvelope.runningHeader}"` : "none"} | footer=${currentEnvelope.runningFooter ? `"${currentEnvelope.runningFooter}"` : "none"}`,
+      );
+    }
+    if (
+      prevEnvelope?.runningHeader &&
+      currentEnvelope?.runningHeader &&
+      prevEnvelope.runningHeader.toLowerCase() !== currentEnvelope.runningHeader.toLowerCase()
+    ) {
+      envLines.push(
+        `  NOTE: Running header changed from "${prevEnvelope.runningHeader}" to "${currentEnvelope.runningHeader}" — verify if a chapter/section transition occurred on this page.`,
+      );
+    }
+    parts.push(envLines.join("\n"));
+  }
+
+  if (runningContext.chapter || runningContext.section || runningContext.subsection) {
+    parts.push(
+      `Active Hierarchy Before This Page: ` +
+      `chapter=${runningContext.chapter ? `"${runningContext.chapter}"` : "none"}, ` +
+      `section=${runningContext.section ? `"${runningContext.section}"` : "none"}, ` +
+      `subsection=${runningContext.subsection ? `"${runningContext.subsection}"` : "none"}`,
+    );
+  }
+
+  if (jumpHints.continuesToPrintedPage || jumpHints.continuedFromPrintedPage) {
+    parts.push(
+      `DETERMINISTIC MAGAZINE JUMP CANDIDATE DETECTED: ` +
+      `continues_to_printed_page=${jumpHints.continuesToPrintedPage ?? "null"}, ` +
+      `continued_from_printed_page=${jumpHints.continuedFromPrintedPage ?? "null"}, ` +
+      `marker="${jumpHints.continuationMarkerText ?? ""}"`,
+    );
+  }
+
+  if (prevRawText) {
+    parts.push(`Previous page (page ${pageNum - 1}) ends with:\n${prevRawText.slice(-450).trim()}`);
+  }
+
+  const blocks = Array.isArray(structuredData?.content_blocks)
+    ? (structuredData!.content_blocks as any[])
+    : [];
+
+  if (blocks.length > 0) {
+    const skeletonLines: string[] = ["Structured Block Skeleton (in reading order):"];
+    blocks.forEach((b: any, idx: number) => {
+      const bType = String(b.block_type ?? b.type ?? "paragraph");
+      const lvl = typeof b.level === "number" ? ` level=${b.level}` : "";
+      const rawTxt = String(b.text ?? b.term ?? b.caption ?? "").replace(/\s+/g, " ").trim();
+      const preview = bType === "heading" || bType === "subheading"
+        ? rawTxt
+        : rawTxt.length > 220
+          ? `${rawTxt.slice(0, 110)} … ${rawTxt.slice(-110)}`
+          : rawTxt;
+      skeletonLines.push(`  [${idx + 1}] (${bType}${lvl}) ${preview}`);
+    });
+    parts.push(skeletonLines.join("\n"));
+  } else if (regions.length > 0) {
+    const regionLines: string[] = ["Detected Visual Regions (in reading order):"];
+    regions.forEach((r: any, idx: number) => {
+      regionLines.push(
+        `  [${r.sequence ?? idx + 1}] type=${r.type} label="${r.label ?? ""}" y=${r.bbox?.y ?? 0}% h=${r.bbox?.h ?? 0}%`,
+      );
+    });
+    parts.push(regionLines.join("\n"));
+  }
+
+  parts.push(`Current page full text (page ${pageNum}):\n${currentRawText}`);
+  parts.push("Analyse this page for structural breaks, cross-page continuity, and magazine page jumps. Reply with ONLY a JSON object — start with { and end with }.");
+
+  return { text: parts.join("\n\n"), jumpHints };
 }
 
 function assertLayoutInvokeResult(result: { content: string }): void {
@@ -599,12 +831,61 @@ function coerceOcrData(data: Record<string, unknown>): Record<string, unknown> {
   return { ...data, content_blocks };
 }
 
-/** Extract the printed page label (e.g. "i", "42") from OCR content blocks. */
-function extractPrintedPageLabel(data: Record<string, unknown>): string | null {
-  if (!Array.isArray(data.content_blocks)) return null;
-  const block = (data.content_blocks as any[]).find((b: any) => (b.block_type ?? b.type) === "page_number");
-  const label = block?.text?.trim() ?? null;
-  return label || null;
+/** Extract the printed page label (e.g. "i", "42") and running header/footer from OCR content blocks & regions. */
+function extractPageEnvelope(
+  data: Record<string, unknown>,
+  regions: any[] = [],
+): { printedPageLabel: string | null; runningHeader: string | null; runningFooter: string | null } {
+  const blocks: any[] = Array.isArray(data.content_blocks) ? (data.content_blocks as any[]) : [];
+  const headerTexts: string[] = [];
+  const footerTexts: string[] = [];
+  let explicitPageNum: string | null = null;
+
+  for (const b of blocks) {
+    const btype = String(b.block_type ?? b.type ?? "").toLowerCase();
+    const txt = String(b.text ?? b.content ?? "").trim();
+    if (!txt) continue;
+    if (btype === "page_number" && !explicitPageNum) {
+      explicitPageNum = txt;
+    } else if (btype === "header" || btype === "running_header") {
+      headerTexts.push(txt);
+    } else if (btype === "footer" || btype === "running_footer") {
+      footerTexts.push(txt);
+    }
+  }
+
+  for (const r of regions) {
+    const rtype = String(r.type ?? r.regionType ?? "").toLowerCase();
+    const txt = String(r.text ?? r.content ?? "").trim();
+    if (!txt) continue;
+    if (rtype === "page_number" && !explicitPageNum) explicitPageNum = txt;
+    else if (rtype === "header" && headerTexts.length === 0) headerTexts.push(txt);
+    else if (rtype === "footer" && footerTexts.length === 0) footerTexts.push(txt);
+  }
+
+  const runningHeader = headerTexts.join(" | ").trim() || null;
+  const runningFooter = footerTexts.join(" | ").trim() || null;
+
+  if (!explicitPageNum) {
+    for (const candidate of [runningFooter, runningHeader]) {
+      if (!candidate) continue;
+      const m = candidate.match(/(?:^|\b(?:page|p\.)\s*|•\s*|\|\s*)([0-9]{1,4}|[ivxlcdm]{1,6})(?:\s*$|\s*[•|])/i);
+      if (m?.[1]) {
+        explicitPageNum = m[1];
+        break;
+      }
+    }
+  }
+
+  return {
+    printedPageLabel: explicitPageNum || null,
+    runningHeader,
+    runningFooter,
+  };
+}
+
+function extractPrintedPageLabel(data: Record<string, unknown>, regions: any[] = []): string | null {
+  return extractPageEnvelope(data, regions).printedPageLabel;
 }
 
 /** Extract readable text from a single OCR block (shared by buildRawText variants). */
@@ -852,11 +1133,13 @@ const WHITESPACE_BRIGHTNESS = 240;
 const NOISE_BLOCK_TYPES = new Set(["page_number"]);
 
 /** Region/block types that indicate readable text content. */
-const TEXT_CONTENT_TYPES = new Set(["heading", "subheading", "paragraph", "sidebar", "callout", "caption", "list"]);
+const TEXT_CONTENT_TYPES = new Set(["heading", "subheading", "paragraph", "sidebar", "callout", "caption", "list", "footnote"]);
+/** Region/block types that carry page-envelope context (headers, footers, page numbers) across pages. */
+const ENVELOPE_CONTENT_TYPES = new Set(["header", "footer", "page_number"]);
 /** Region/block types that indicate tabular or structured game data. */
 const TABULAR_CONTENT_TYPES = new Set(["table", "stat_block"]);
-/** Region types that are purely visual (images, maps, art). */
-const VISUAL_CONTENT_TYPES = new Set(["illustration", "map", "graphic"]);
+/** Region types that are purely visual (images, maps, art, diagrams). */
+const VISUAL_CONTENT_TYPES = new Set(["illustration", "map", "graphic", "diagram"]);
 /** Region types that are ornamental or non-body (headers, footers, ads). */
 const DECORATIVE_CONTENT_TYPES = new Set(["advertisement", "header", "footer", "page_number"]);
 
@@ -1002,6 +1285,9 @@ function buildPageJsonOutput(params: {
         /** Tail of the previous page's text (~500 chars) when continues_from_previous_page is true. */
         text_from_previous_page:              (continuityFlags.continuesFromPreviousPage && prevPageTailText) ? prevPageTailText : null,
         continues_to_next_page:               continuityFlags.continuesToNextPage ?? false,
+        continues_to_printed_page:            continuityFlags.continuesToPrintedPage ?? null,
+        continued_from_printed_page:          continuityFlags.continuedFromPrintedPage ?? null,
+        continuation_marker_text:             continuityFlags.continuationMarkerText ?? null,
         mid_sentence_break_at_end:            continuityFlags.midSentenceBreakAtEnd ?? false,
         section_continues_from_previous_page: continuityFlags.sectionContinuesFromPreviousPage ?? false,
       } : null,
@@ -1036,7 +1322,10 @@ async function generateSectionSummaries(documentId: number, jobId: number): Prom
   for (const summary of pending) {
     try {
       const endPage = summary.endPageNumber ?? summary.startPageNumber;
-      const pages = await getOcrTextForPageRange(documentId, summary.startPageNumber, endPage);
+      const segments = Array.isArray((summary as any).pageSegments) && (summary as any).pageSegments.length > 0
+        ? ((summary as any).pageSegments as Array<{ startPageNumber: number; endPageNumber: number }>)
+        : [{ startPageNumber: summary.startPageNumber, endPageNumber: endPage }];
+      const pages = await getOcrTextForPageSegments(documentId, segments);
       const combinedText = pages
         .map(p => p.rawText ?? "")
         .filter(t => t.length > 0)
@@ -1047,10 +1336,13 @@ async function generateSectionSummaries(documentId: number, jobId: number): Prom
         continue;
       }
 
+      const rangeDesc = segments
+        .map(s => s.startPageNumber === s.endPageNumber ? `${s.startPageNumber}` : `${s.startPageNumber}–${s.endPageNumber}`)
+        .join(", ");
       const sectionLabel = [
         summary.levelType,
         summary.headingText ? `"${summary.headingText}"` : null,
-        `(pages ${summary.startPageNumber}–${endPage})`,
+        `(pages ${rangeDesc})`,
       ].filter(Boolean).join(" ");
 
       const content: UserContentPart[] = [{
@@ -1134,13 +1426,61 @@ export async function pauseJob(jobId: number): Promise<void> {
 }
 
 /**
- * Resume a paused job by creating a new block starting at the first unprocessed page.
- * Returns the new job ID, or null if the job isn't paused.
+ * Resume a paused or stage_held job:
+ * - If status === "paused": creates a new block starting at the first unprocessed page,
+ *   carrying forward targetStages / stopAfterStage.
+ * - If status === "stage_held": advances to the next stage (or explicit targetStages / stopAfterStage)
+ *   starting at pageOffset 0 on the same documentId, and marks the held job row "completed".
  */
-export async function resumeJob(jobId: number): Promise<number | null> {
+export async function resumeJob(
+  jobId: number,
+  options?: {
+    targetStages?: string[] | null;
+    stopAfterStage?: string | null;
+    holdEachStage?: boolean;
+  },
+): Promise<number | null> {
   pauseRequestedJobIds.delete(jobId); // clear any lingering signal
   const job = await getIngestionJobById(jobId);
-  if (!job || job.status !== "paused") return null;
+  if (!job || (job.status !== "paused" && job.status !== "stage_held")) return null;
+
+  if (job.status === "stage_held") {
+    const nextStage = getNextPrimaryStage((job as any).heldAtStage);
+    const targetStages = options?.targetStages && options.targetStages.length > 0
+      ? options.targetStages
+      : nextStage
+        ? [nextStage]
+        : null;
+    if (!targetStages || targetStages.length === 0) {
+      await updateIngestionJobStatus(jobId, { status: "completed", completedAt: new Date() }).catch(() => {});
+      return null;
+    }
+    const stopAfterStage = options?.stopAfterStage !== undefined
+      ? options.stopAfterStage
+      : options?.holdEachStage || (job as any).stopAfterStage
+        ? targetStages[targetStages.length - 1]
+        : null;
+
+    await updateIngestionJobStatus(jobId, { status: "completed", completedAt: new Date() }).catch(() => {});
+    const newJobId = await createIngestionJob({
+      sourceFile: job.sourceFile,
+      storageProvider: (job as any).storageProvider ?? "local",
+      driveFileId: (job as any).driveFileId ?? null,
+      gameSystem: job.gameSystem ?? null,
+      documentId: job.documentId ?? undefined,
+      pageOffset: 0,
+      blockSize: job.blockSize ?? 10,
+      targetStages,
+      stopAfterStage,
+      status: "queued",
+    } as any);
+    console.log(
+      `[Pipeline] Stage-held job ${jobId} (held at ${(job as any).heldAtStage}) advanced → job ${newJobId} ` +
+      `(stages: ${targetStages.join(", ")}, stopAfter: ${stopAfterStage ?? "none"})`,
+    );
+    startJob(newJobId);
+    return newJobId;
+  }
 
   const resumeOffset = (job.pageOffset ?? 0) + (job.processedPages ?? 0);
   const newJobId = await createIngestionJob({
@@ -1151,9 +1491,47 @@ export async function resumeJob(jobId: number): Promise<number | null> {
     documentId: job.documentId ?? undefined,
     pageOffset: resumeOffset,
     blockSize: job.blockSize ?? 10,
+    targetStages: options?.targetStages !== undefined ? options.targetStages : ((job as any).targetStages ?? null),
+    stopAfterStage: options?.stopAfterStage !== undefined ? options.stopAfterStage : ((job as any).stopAfterStage ?? null),
     status: "queued",
   } as any);
   console.log(`[Pipeline] Job ${jobId} resumed — new job ${newJobId} starting at page ${resumeOffset + 1}`);
+  startJob(newJobId);
+  return newJobId;
+}
+
+/**
+ * Enqueue a stage-specific job run across an existing document's already-rendered pages.
+ * Allows running or re-running specific stages (e.g. layout_analysis, bbox_detection,
+ * tabular_extraction, content_break_detect) after swapping local models.
+ */
+export async function runDocumentStageJob(params: {
+  documentId: number;
+  targetStages: PrimaryPipelineStage[];
+  stopAfterStage?: PrimaryPipelineStage | null;
+  blockSize?: number;
+}): Promise<number> {
+  const doc = await getDocumentById(params.documentId);
+  if (!doc) throw new Error(`Document ${params.documentId} not found`);
+  const prevJob = doc.ingestionJobId ? await getIngestionJobById(doc.ingestionJobId) : undefined;
+  const sourceFile = prevJob?.sourceFile ?? doc.pdfUrl ?? doc.filename;
+
+  const newJobId = await createIngestionJob({
+    sourceFile,
+    storageProvider: (prevJob as any)?.storageProvider ?? "local",
+    driveFileId: (prevJob as any)?.driveFileId ?? null,
+    gameSystem: doc.gameSystem ?? prevJob?.gameSystem ?? null,
+    documentId: doc.id,
+    pageOffset: 0,
+    blockSize: params.blockSize ?? prevJob?.blockSize ?? 10,
+    targetStages: params.targetStages,
+    stopAfterStage: params.stopAfterStage ?? null,
+    status: "queued",
+  } as any);
+  console.log(
+    `[Pipeline] Document ${doc.id} stage job ${newJobId} queued ` +
+    `(stages: ${params.targetStages.join(", ")}, stopAfter: ${params.stopAfterStage ?? "none"})`,
+  );
   startJob(newJobId);
   return newJobId;
 }
@@ -1227,6 +1605,14 @@ async function _runJob(jobId: number): Promise<number | null> {
 
   const pageOffset = (job as any).pageOffset ?? 0;
   const blockSize  = (job as any).blockSize  ?? 10;
+  const jobTargetStages = (job as any).targetStages as string[] | null | undefined;
+  const jobStopAfterStage = (job as any).stopAfterStage as string | null | undefined;
+  const activeStages = resolveActiveStages(jobTargetStages, jobStopAfterStage);
+  const activeStageSet = new Set<string>(activeStages);
+  const isStageGatedRun = Boolean(
+    (Array.isArray(jobTargetStages) && jobTargetStages.length > 0 && jobTargetStages.length < PRIMARY_PIPELINE_STAGES.length)
+    || (jobStopAfterStage && jobStopAfterStage !== "content_break_detect"),
+  );
 
   // ── Stage: document_registration ───────────────────────────────────────────
   await updateIngestionJobStatus(jobId, {
@@ -1244,26 +1630,20 @@ async function _runJob(jobId: number): Promise<number | null> {
   let sourceFile = job.sourceFile;
   let tempDownloadPath: string | null = null;
 
-  if ((job as any).storageProvider === "google_drive" && (job as any).driveFileId) {
-    await updateIngestionJobStatus(jobId, { currentStage: "downloading_source" });
-    const driveFileId = (job as any).driveFileId as string;
-    const fileName = await getDriveFileName(driveFileId);
-    tempDownloadPath = join(jobWorkspace, fileName);
-    await downloadDriveFile(driveFileId, tempDownloadPath);
-    sourceFile = tempDownloadPath;
-    console.log(`[Pipeline] Job ${jobId}: downloaded "${fileName}" from Google Drive`);
-  }
-
-  // Chained block jobs carry the parent document's ID so all blocks write to the
-  // same document record.  First-block jobs have no documentId yet — they create
-  // the document and then store the ID back on their own job row so that (a) the
-  // chain creation below can forward it, and (b) recoverQueuedJobs finds it after
-  // a server restart.
   const existingDocumentId = (job as any).documentId as number | null | undefined;
   let documentId: number;
   if (existingDocumentId) {
     documentId = existingDocumentId;
   } else {
+    if ((job as any).storageProvider === "google_drive" && (job as any).driveFileId) {
+      await updateIngestionJobStatus(jobId, { currentStage: "downloading_source" });
+      const driveFileId = (job as any).driveFileId as string;
+      const fileName = await getDriveFileName(driveFileId);
+      tempDownloadPath = join(jobWorkspace, fileName);
+      await downloadDriveFile(driveFileId, tempDownloadPath);
+      sourceFile = tempDownloadPath;
+      console.log(`[Pipeline] Job ${jobId}: downloaded "${fileName}" from Google Drive`);
+    }
     const createdDoc = await createDocument({
       filename: basename(sourceFile),
       gameSystem: job.gameSystem ?? undefined,
@@ -1275,259 +1655,310 @@ async function _runJob(jobId: number): Promise<number | null> {
     await updateIngestionJobStatus(jobId, { documentId } as any);
   }
 
-  // ── Stage: pdf_to_png ─────────────────────────────────────────────────────
-  await updateIngestionJobStatus(jobId, { currentStage: "pdf_to_png" });
-
-  // Count total pages so we know whether to chain a follow-up job
-  const totalDocPages = /\.pdf$/i.test(sourceFile)
-    ? await countPdfPages(sourceFile)
-    : 1;
-
+  const docRecord = await getDocumentById(documentId);
   const firstPage = pageOffset + 1;
   const lastPage  = pageOffset + blockSize;
 
-  console.log(`[Pipeline] Job ${jobId}: converting pages ${firstPage}–${Math.min(lastPage, totalDocPages)} of ${totalDocPages}…`);
+  // Check if pages for this block already exist in document_pages (e.g. stage-held resume or stage re-run)
+  const allExistingDocPages = existingDocumentId
+    ? (await getPagesByDocumentId(documentId)).filter(p => (p.partIndex ?? 0) === 0)
+    : [];
+  const existingBlockPages = allExistingDocPages
+    .filter(p => p.pageNumber >= firstPage && p.pageNumber <= lastPage && p.rawPngUrl)
+    .sort((a, b) => a.pageNumber - b.pageNumber);
 
-  let pageFiles = await convertToPages(sourceFile, pagesDir, firstPage, Math.min(lastPage, totalDocPages));
-  if (pageFiles.length === 0) throw new Error("No pages produced from source file");
+  const reuseExistingPages = existingBlockPages.length > 0 && (
+    existingBlockPages.length === blockSize ||
+    (allExistingDocPages.length > 0 && lastPage >= allExistingDocPages.length && existingBlockPages.length === allExistingDocPages.filter(p => p.pageNumber >= firstPage).length)
+  );
 
-  // ── Stage: pdf_text_extract ───────────────────────────────────────────────
-  // Must run while sourceFile is still on disk — Drive temp files are deleted
-  // immediately after this block. Non-fatal: image-only PDFs produce no usable
-  // text and simply leave every entry in nativePageTexts as null.
-  const nativePageTexts: Array<string | null> = new Array(pageFiles.length).fill(null);
-  // Set by pdf_column_detect below; used by isMultiColumnLayout and layout_analysis context.
-  let detectedDocColumns = 1;
-  let columnGutterPositions: number[] = [];
-  let columnLayoutSampleText: string | null = null;   // layout-mode text for LLM validation
-  if (/\.pdf$/i.test(sourceFile)) {
-    await updateIngestionJobStatus(jobId, { currentStage: "pdf_text_extract" });
-    try {
-      const rawTexts = await extractNativePdfTextBatch(
-        sourceFile, firstPage, Math.min(lastPage, totalDocPages),
-      );
-      for (let i = 0; i < pageFiles.length; i++) {
-        const t = rawTexts[i] ?? "";
-        nativePageTexts[i] = hasUsableEmbeddedText(t) ? t : null;
-      }
-      const embeddedCount = nativePageTexts.filter(t => t !== null).length;
-      console.log(`[Pipeline] Job ${jobId}: native PDF text — ${embeddedCount}/${pageFiles.length} pages have embedded text`);
-    } catch (err: any) {
-      console.warn(`[Pipeline] Job ${jobId}: pdf_text_extract failed (non-fatal): ${err.message}`);
-    }
+  let totalDocPages = docRecord?.totalPages && docRecord.totalPages > 0
+    ? docRecord.totalPages
+    : allExistingDocPages.length > 0
+      ? allExistingDocPages.length
+      : 1;
 
-    // ── Stage: pdf_column_detect (whitespace analysis) ───────────────────────
-    // Run pdftotext -layout on the first page with embedded text to detect
-    // column gutters via whitespace density.  LLM validation follows after
-    // pageIds are known (see block below).  Both steps are non-fatal.
-    const firstTextIdx = nativePageTexts.findIndex(t => t !== null);
-    if (firstTextIdx >= 0) {
-      try {
-        const layoutText = await extractLayoutModePdfTextPage(
-          sourceFile, firstPage + firstTextIdx,
-        );
-        if (hasUsableEmbeddedText(layoutText)) {
-          const { columnCount, gutterPositions } = detectColumnsFromLayoutText(layoutText);
-          if (columnCount > 1) {
-            detectedDocColumns = columnCount;
-            columnGutterPositions = gutterPositions;
-            columnLayoutSampleText = layoutText;
-            console.log(`[Pipeline] Job ${jobId}: pdf_column_detect — whitespace analysis suggests ${columnCount} columns`);
-          }
-        }
-      } catch (err: any) {
-        console.warn(`[Pipeline] Job ${jobId}: pdf_column_detect (whitespace) failed (non-fatal): ${err.message}`);
-      }
-    }
-  }
-
-  // Delete the Drive temp download now that pages are extracted
-  if (tempDownloadPath) await deleteLocalFile(tempDownloadPath);
-
-  await updateIngestionJobStatus(jobId, { totalPages: pageFiles.length });
-  console.log(`[Pipeline] Job ${jobId}: ${pageFiles.length} pages in this block`);
-
-  // Create documentPage records for all pages upfront
+  let pageFiles: string[] = [];
+  let rawPageFiles: string[] = [];
   const pageIds: number[] = [];
-  for (let i = 0; i < pageFiles.length; i++) {
-    const page = await createDocumentPage({
-      documentId,
-      pageNumber: pageOffset + i + 1,
-      rawPngUrl: pageFiles[i],
+  const nativePageTexts: Array<string | null> = [];
+  let detectedDocColumns = 1;
+  const existingPageMap = new Map<number, (typeof allExistingDocPages)[0]>();
+
+  if (reuseExistingPages) {
+    console.log(
+      `[Pipeline] Job ${jobId}: reusing ${existingBlockPages.length} existing rendered page(s) ` +
+      `(pp. ${existingBlockPages[0].pageNumber}–${existingBlockPages[existingBlockPages.length - 1].pageNumber}) ` +
+      `for stage run [${activeStages.join(", ")}]`,
+    );
+    for (const ep of existingBlockPages) {
+      pageIds.push(ep.id);
+      rawPageFiles.push(ep.rawPngUrl!);
+      pageFiles.push((ep.wasPreprocessed && ep.preprocessedPngUrl) ? ep.preprocessedPngUrl : ep.rawPngUrl!);
+      nativePageTexts.push(ep.nativeText ?? null);
+      existingPageMap.set(ep.id, ep);
+    }
+    await updateIngestionJobStatus(jobId, {
+      totalPages: pageFiles.length,
+      status: "pass1_ocr",
+      currentStage: activeStages[0] ?? "layout_analysis",
     });
-    pageIds.push(page.id);
-  }
-
-  // Persist native text and embedded-text flag now that page IDs are known
-  for (let i = 0; i < pageIds.length; i++) {
-    const nt = nativePageTexts[i];
-    if (nt !== null) {
-      await updateDocumentPage(pageIds[i], { nativeText: nt, hasEmbeddedText: true });
+  } else {
+    if (!tempDownloadPath && (job as any).storageProvider === "google_drive" && (job as any).driveFileId) {
+      await updateIngestionJobStatus(jobId, { currentStage: "downloading_source" });
+      const driveFileId = (job as any).driveFileId as string;
+      const fileName = await getDriveFileName(driveFileId);
+      tempDownloadPath = join(jobWorkspace, fileName);
+      await downloadDriveFile(driveFileId, tempDownloadPath);
+      sourceFile = tempDownloadPath;
+      console.log(`[Pipeline] Job ${jobId}: downloaded "${fileName}" from Google Drive`);
     }
-  }
 
-  // ── Stage: pdf_column_detect (LLM validation) ────────────────────────────
-  // Whitespace analysis found a likely gutter — validate by asking the LLM
-  // whether the row-by-row or column-separated reading is more coherent.
-  // A "single" result resets detectedDocColumns to 1 (suppresses false positives).
-  if (columnLayoutSampleText !== null && columnGutterPositions.length > 0 && pageIds.length > 0) {
-    try {
-      await updateIngestionJobStatus(jobId, { currentStage: "pdf_column_detect" });
-      await PAGE_LLM_SEMAPHORE.acquire();
+    // ── Stage: pdf_to_png ─────────────────────────────────────────────────────
+    await updateIngestionJobStatus(jobId, { currentStage: "pdf_to_png" });
+
+    totalDocPages = /\.pdf$/i.test(sourceFile)
+      ? await countPdfPages(sourceFile)
+      : 1;
+
+    console.log(`[Pipeline] Job ${jobId}: converting pages ${firstPage}–${Math.min(lastPage, totalDocPages)} of ${totalDocPages}…`);
+
+    pageFiles = await convertToPages(sourceFile, pagesDir, firstPage, Math.min(lastPage, totalDocPages));
+    if (pageFiles.length === 0) throw new Error("No pages produced from source file");
+    for (let i = 0; i < pageFiles.length; i++) nativePageTexts.push(null);
+
+    // ── Stage: pdf_text_extract ───────────────────────────────────────────────
+    let columnGutterPositions: number[] = [];
+    let columnLayoutSampleText: string | null = null;
+    if (/\.pdf$/i.test(sourceFile)) {
+      await updateIngestionJobStatus(jobId, { currentStage: "pdf_text_extract" });
       try {
-        const columnFlows = reconstructColumnFlows(columnLayoutSampleText, columnGutterPositions);
-        const flatSample = columnLayoutSampleText
-          .split("\n").filter(l => l.trim().length > 0).slice(0, 8).join(" ").trim().slice(0, 800);
-        const colSample = columnFlows
-          .map((f, idx) => `[Column ${idx + 1}]\n${f.split("\n").slice(0, 5).join("\n")}`)
-          .join("\n\n").slice(0, 800);
-        const validationContent: UserContentPart[] = [{
-          type: "text",
-          text: `Row-by-row reading:\n${flatSample}\n\nColumn-separated reading:\n${colSample}\n\nWhich reads as more coherent prose? Reply with ONLY a JSON object.`,
-        }];
-        const result = await invokeStage(
-          "pdf_column_detect",
-          validationContent,
-          undefined,
-          PROMPT_COLUMN_LAYOUT_CHECK,
-          { ...JSON_INVOKE_OPTS },
-          { pageId: pageIds[0], jobId },
+        const rawTexts = await extractNativePdfTextBatch(
+          sourceFile, firstPage, Math.min(lastPage, totalDocPages),
         );
-        const parsed = parseJsonResponse(result.content);
-        if (parsed.layout === "single") {
-          detectedDocColumns = 1;
-          columnGutterPositions = [];
-          console.log(`[Pipeline] Job ${jobId}: pdf_column_detect — LLM overrode to single-column`);
-        } else {
-          console.log(`[Pipeline] Job ${jobId}: pdf_column_detect — LLM confirmed ${detectedDocColumns}-column layout`);
+        for (let i = 0; i < pageFiles.length; i++) {
+          const t = rawTexts[i] ?? "";
+          nativePageTexts[i] = hasUsableEmbeddedText(t) ? t : null;
         }
-      } finally {
-        PAGE_LLM_SEMAPHORE.release();
+        const embeddedCount = nativePageTexts.filter(t => t !== null).length;
+        console.log(`[Pipeline] Job ${jobId}: native PDF text — ${embeddedCount}/${pageFiles.length} pages have embedded text`);
+      } catch (err: any) {
+        console.warn(`[Pipeline] Job ${jobId}: pdf_text_extract failed (non-fatal): ${err.message}`);
       }
-    } catch (err: any) {
-      console.warn(`[Pipeline] Job ${jobId}: pdf_column_detect LLM validation failed (non-fatal): ${err.message}`);
-    }
-  }
 
-  // ── Stage: preprocess (binarize/denoise) — optional ──────────────────────
-  // rawPageFiles = original full-colour PNGs (always preserved).
-  // pageFiles    = preprocessed versions after this block (used for all text/OCR/tabular stages).
-  //
-  // IMPORTANT: stages that extract or describe visual content (illustrations,
-  // maps, photographs) MUST use rawPageFiles paths, not pageFiles, so that colour
-  // information and image quality are preserved. Text-extraction stages (layout,
-  // bbox, OCR, tabular) benefit from the cleaner binarized versions.
-  const rawPageFiles = [...pageFiles]; // snapshot originals before possible reassignment
-
-  // ── Stage: rotation_detection ─────────────────────────────────────────────
-  // Detects and auto-corrects rotated pages BEFORE preprocessing and layout
-  // analysis so all downstream stages receive correctly-oriented images.
-  // Files are overwritten in place — both rawPageFiles and pageFiles reflect
-  // the correction since they point to the same paths at this stage.
-  {
-    await updateIngestionJobStatus(jobId, { currentStage: "rotation_detection" });
-    const majorityIsPortrait = await detectDocumentMajorityIsPortrait(pageFiles);
-    let correctedCount = 0;
-    let flaggedCount = 0;
-    for (let i = 0; i < pageFiles.length; i++) {
-      try {
-        const result = await detectAndCorrectPageRotation(pageFiles[i], majorityIsPortrait);
-        if (result.degrees !== 0) {
-          const updates: Record<string, unknown> = { detectedRotation: result.degrees };
-          if (result.corrected) {
-            updates.rotationCorrected = true;
-            if (result.newWidth) updates.imageWidth = result.newWidth;
-            if (result.newHeight) updates.imageHeight = result.newHeight;
-            correctedCount++;
-          } else {
-            flaggedCount++;
+      // ── Stage: pdf_column_detect (whitespace analysis) ───────────────────────
+      const firstTextIdx = nativePageTexts.findIndex(t => t !== null);
+      if (firstTextIdx >= 0) {
+        try {
+          const layoutText = await extractLayoutModePdfTextPage(
+            sourceFile, firstPage + firstTextIdx,
+          );
+          if (hasUsableEmbeddedText(layoutText)) {
+            const { columnCount, gutterPositions } = detectColumnsFromLayoutText(layoutText);
+            if (columnCount > 1) {
+              detectedDocColumns = columnCount;
+              columnGutterPositions = gutterPositions;
+              columnLayoutSampleText = layoutText;
+              console.log(`[Pipeline] Job ${jobId}: pdf_column_detect — whitespace analysis suggests ${columnCount} columns`);
+            }
           }
-          await updateDocumentPage(pageIds[i], updates as any);
+        } catch (err: any) {
+          console.warn(`[Pipeline] Job ${jobId}: pdf_column_detect (whitespace) failed (non-fatal): ${err.message}`);
+        }
+      }
+    }
+
+    // Delete the Drive temp download now that pages are extracted
+    if (tempDownloadPath) await deleteLocalFile(tempDownloadPath);
+
+    await updateIngestionJobStatus(jobId, { totalPages: pageFiles.length });
+    console.log(`[Pipeline] Job ${jobId}: ${pageFiles.length} pages in this block`);
+
+    // Create documentPage records for all pages upfront
+    for (let i = 0; i < pageFiles.length; i++) {
+      const page = await createDocumentPage({
+        documentId,
+        pageNumber: pageOffset + i + 1,
+        rawPngUrl: pageFiles[i],
+      });
+      pageIds.push(page.id);
+    }
+
+    // Persist native text and embedded-text flag now that page IDs are known
+    for (let i = 0; i < pageIds.length; i++) {
+      const nt = nativePageTexts[i];
+      if (nt !== null) {
+        await updateDocumentPage(pageIds[i], { nativeText: nt, hasEmbeddedText: true });
+      }
+    }
+
+    // ── Stage: pdf_column_detect (LLM validation) ────────────────────────────
+    if (columnLayoutSampleText !== null && columnGutterPositions.length > 0 && pageIds.length > 0) {
+      try {
+        await updateIngestionJobStatus(jobId, { currentStage: "pdf_column_detect" });
+        await PAGE_LLM_SEMAPHORE.acquire();
+        try {
+          const columnFlows = reconstructColumnFlows(columnLayoutSampleText, columnGutterPositions);
+          const flatSample = columnLayoutSampleText
+            .split("\n").filter(l => l.trim().length > 0).slice(0, 8).join(" ").trim().slice(0, 800);
+          const colSample = columnFlows
+            .map((f, idx) => `[Column ${idx + 1}]\n${f.split("\n").slice(0, 5).join("\n")}`)
+            .join("\n\n").slice(0, 800);
+          const validationContent: UserContentPart[] = [{
+            type: "text",
+            text: `Row-by-row reading:\n${flatSample}\n\nColumn-separated reading:\n${colSample}\n\nWhich reads as more coherent prose? Reply with ONLY a JSON object.`,
+          }];
+          const result = await invokeStage(
+            "pdf_column_detect",
+            validationContent,
+            undefined,
+            PROMPT_COLUMN_LAYOUT_CHECK,
+            { ...JSON_INVOKE_OPTS },
+            { pageId: pageIds[0], jobId },
+          );
+          const parsed = parseJsonResponse(result.content);
+          if (parsed.layout === "single") {
+            detectedDocColumns = 1;
+            columnGutterPositions = [];
+            console.log(`[Pipeline] Job ${jobId}: pdf_column_detect — LLM overrode to single-column`);
+          } else {
+            console.log(`[Pipeline] Job ${jobId}: pdf_column_detect — LLM confirmed ${detectedDocColumns}-column layout`);
+          }
+        } finally {
+          PAGE_LLM_SEMAPHORE.release();
         }
       } catch (err: any) {
-        console.warn(`[Pipeline] Job ${jobId} p${pageOffset + i + 1}: rotation_detection failed (non-fatal): ${err.message}`);
+        console.warn(`[Pipeline] Job ${jobId}: pdf_column_detect LLM validation failed (non-fatal): ${err.message}`);
       }
     }
-    if (correctedCount > 0 || flaggedCount > 0) {
-      console.log(
-        `[Pipeline] Job ${jobId}: rotation_detection — ` +
-        `${correctedCount} auto-corrected, ${flaggedCount} flagged (low confidence / direction unknown)`,
-      );
-    } else {
-      console.log(`[Pipeline] Job ${jobId}: rotation_detection — all ${pageFiles.length} pages upright`);
-    }
-  }
 
-  if (pipelineConfig.binarize.enabled) {
-    await updateIngestionJobStatus(jobId, { currentStage: "preprocess" });
-    const preprocessDir = join(jobWorkspace, "preprocessed");
-    const preprocessed = await preprocessPageImages(pageFiles, preprocessDir, pipelineConfig.binarize);
+    rawPageFiles = [...pageFiles]; // snapshot originals before possible reassignment
 
-    // Update DB records with the preprocessed URLs; pipeline uses preprocessed paths
-    for (let i = 0; i < preprocessed.length; i++) {
-      if (preprocessed[i] !== pageFiles[i]) {
-        await updateDocumentPage(pageIds[i], {
-          preprocessedPngUrl: preprocessed[i],
-          wasPreprocessed: true,
-          preprocessingApplied: [
-            pipelineConfig.binarize.grayscale ? "grayscale" : null,
-            pipelineConfig.binarize.sharpenSigma > 0 ? `sharpen(${pipelineConfig.binarize.sharpenSigma})` : null,
-            pipelineConfig.binarize.threshold > 0 ? `threshold(${pipelineConfig.binarize.threshold})` : "threshold(otsu)",
-            pipelineConfig.binarize.denoise ? "denoise" : null,
-          ].filter(Boolean).join("+"),
-        });
+    // ── Stage: rotation_detection ─────────────────────────────────────────────
+    {
+      await updateIngestionJobStatus(jobId, { currentStage: "rotation_detection" });
+      const majorityIsPortrait = await detectDocumentMajorityIsPortrait(pageFiles);
+      let correctedCount = 0;
+      let flaggedCount = 0;
+      for (let i = 0; i < pageFiles.length; i++) {
+        try {
+          const result = await detectAndCorrectPageRotation(pageFiles[i], majorityIsPortrait);
+          if (result.degrees !== 0) {
+            const updates: Record<string, unknown> = { detectedRotation: result.degrees };
+            if (result.corrected) {
+              updates.rotationCorrected = true;
+              if (result.newWidth) updates.imageWidth = result.newWidth;
+              if (result.newHeight) updates.imageHeight = result.newHeight;
+              correctedCount++;
+            } else {
+              flaggedCount++;
+            }
+            await updateDocumentPage(pageIds[i], updates as any);
+          }
+        } catch (err: any) {
+          console.warn(`[Pipeline] Job ${jobId} p${pageOffset + i + 1}: rotation_detection failed (non-fatal): ${err.message}`);
+        }
+      }
+      if (correctedCount > 0 || flaggedCount > 0) {
+        console.log(
+          `[Pipeline] Job ${jobId}: rotation_detection — ` +
+          `${correctedCount} auto-corrected, ${flaggedCount} flagged (low confidence / direction unknown)`,
+        );
+      } else {
+        console.log(`[Pipeline] Job ${jobId}: rotation_detection — all ${pageFiles.length} pages upright`);
       }
     }
-    pageFiles = preprocessed;
-    console.log(`[Pipeline] Job ${jobId}: preprocessing applied to ${preprocessed.length} pages`);
-  }
 
-  // ── Stage: document_intelligence (first block only) ───────────────────────
-  // Uses ORIGINAL images: cover art, publisher logos, and background colours
-  // are lost in binarized versions and are needed for accurate metadata extraction.
-  if (pageOffset === 0) {
-    await updateIngestionJobStatus(jobId, {
-      status: "pass1_ocr",
-      currentStage: "document_intelligence",
-    });
+    if (pipelineConfig.binarize.enabled) {
+      await updateIngestionJobStatus(jobId, { currentStage: "preprocess" });
+      const preprocessDir = join(jobWorkspace, "preprocessed");
+      const preprocessed = await preprocessPageImages(pageFiles, preprocessDir, pipelineConfig.binarize);
 
-    const sampleFiles = rawPageFiles.slice(0, Math.min(2, rawPageFiles.length));
-    try {
-      const sampleContent: UserContentPart[] = [];
-      for (const f of sampleFiles) sampleContent.push(await imageContent(f));
-      sampleContent.push({ type: "text", text: "Extract the document metadata from these pages. Reply with ONLY a JSON object — start with { and end with }." });
+      for (let i = 0; i < preprocessed.length; i++) {
+        if (preprocessed[i] !== pageFiles[i]) {
+          await updateDocumentPage(pageIds[i], {
+            preprocessedPngUrl: preprocessed[i],
+            wasPreprocessed: true,
+            preprocessingApplied: [
+              pipelineConfig.binarize.grayscale ? "grayscale" : null,
+              pipelineConfig.binarize.sharpenSigma > 0 ? `sharpen(${pipelineConfig.binarize.sharpenSigma})` : null,
+              pipelineConfig.binarize.threshold > 0 ? `threshold(${pipelineConfig.binarize.threshold})` : "threshold(otsu)",
+              pipelineConfig.binarize.denoise ? "denoise" : null,
+            ].filter(Boolean).join("+"),
+          });
+        }
+      }
+      pageFiles = preprocessed;
+      console.log(`[Pipeline] Job ${jobId}: preprocessing applied to ${preprocessed.length} pages`);
+    }
 
-      const result = await invokeStage("document_intelligence", sampleContent, undefined, PROMPT_DOCUMENT_INTELLIGENCE,
-        { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_DOC_INTEL }, { jobId });
-      const meta = parseJsonResponse(result.content);
-
-      await updateDocument(documentId, {
-        title: (meta.canonical_title as string) || undefined,
-        publisher: (meta.publisher as string) || undefined,
-        documentType: (meta.document_type as string) || undefined,
-        documentSummary: (meta.document_summary as string) || undefined,
+    // ── Stage: document_intelligence (first block only) ───────────────────────
+    if (pageOffset === 0) {
+      await updateIngestionJobStatus(jobId, {
+        status: "pass1_ocr",
+        currentStage: "document_intelligence",
       });
-      console.log(`[Pipeline] Job ${jobId}: document_intelligence — "${meta.canonical_title}"`);
-    } catch (err: any) {
-      console.warn(`[Pipeline] Job ${jobId}: document_intelligence failed (continuing): ${err.message}`);
-      await updateDocument(documentId, { title: basename(sourceFile) });
+
+      const sampleFiles = rawPageFiles.slice(0, Math.min(2, rawPageFiles.length));
+      try {
+        const sampleContent: UserContentPart[] = [];
+        for (const f of sampleFiles) sampleContent.push(await imageContent(f));
+        sampleContent.push({ type: "text", text: "Extract the document metadata from these pages. Reply with ONLY a JSON object — start with { and end with }." });
+
+        const result = await invokeStage("document_intelligence", sampleContent, undefined, PROMPT_DOCUMENT_INTELLIGENCE,
+          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_DOC_INTEL }, { jobId });
+        const meta = parseJsonResponse(result.content);
+
+        await updateDocument(documentId, {
+          title: (meta.canonical_title as string) || undefined,
+          publisher: (meta.publisher as string) || undefined,
+          documentType: (meta.document_type as string) || undefined,
+          documentSummary: (meta.document_summary as string) || undefined,
+        });
+        console.log(`[Pipeline] Job ${jobId}: document_intelligence — "${meta.canonical_title}"`);
+      } catch (err: any) {
+        console.warn(`[Pipeline] Job ${jobId}: document_intelligence failed (continuing): ${err.message}`);
+        await updateDocument(documentId, { title: basename(sourceFile) });
+      }
+    } else {
+      await updateIngestionJobStatus(jobId, { status: "pass1_ocr", currentStage: activeStages[0] ?? "layout_analysis" });
     }
-  } else {
-    await updateIngestionJobStatus(jobId, { status: "pass1_ocr", currentStage: "layout_analysis" });
+  }
+
+  const latestDocRecord = await getDocumentById(documentId);
+  const existingOcrs = pageIds.length > 0 ? await getOcrResultsByPageIds(pageIds).catch(() => []) : [];
+  const existingOcrMap = new Map(existingOcrs.map(r => [r.pageId, r]));
+
+  // Seed prevRawText and running section headings if starting at pageOffset > 0
+  let prevRawText: string | null = null;
+  let prevPageTailText: string | null = null;
+  let prevPageEnvelope: { runningHeader: string | null; runningFooter: string | null } = {
+    runningHeader: null,
+    runningFooter: null,
+  };
+  let currentChapterHeading: string | null = null;
+  let currentSectionHeading: string | null = null;
+  let currentSubsectionHeading: string | null = null;
+
+  if (pageOffset > 0) {
+    const prevPageRow = await getPageByDocumentAndNumber(documentId, pageOffset);
+    if (prevPageRow) {
+      const prevMeta = ((prevPageRow as any).layoutMetadata as Record<string, unknown> | null) ?? {};
+      prevPageEnvelope = {
+        runningHeader: typeof prevMeta.running_header === "string" ? prevMeta.running_header : null,
+        runningFooter: typeof prevMeta.running_footer === "string" ? prevMeta.running_footer : null,
+      };
+      const prevOcrRow = await getOcrResultByPageId(prevPageRow.id).catch(() => null);
+      if (prevOcrRow?.rawText) {
+        prevRawText = prevOcrRow.rawText;
+        prevPageTailText = prevOcrRow.rawText.slice(-500);
+      }
+    }
   }
 
   // ── Per-page stages ───────────────────────────────────────────────────────
   const confidences: number[] = [];
   let processedPages = 0;
-  let prevRawText: string | null = null;       // full text of previous page — fed to content_break_detect
-  let prevPageTailText: string | null = null;  // last ~500 chars of previous page — stored in pageJsonOutput continuation context
-  // Running section headings — updated as structural breaks are encountered across pages
-  let currentChapterHeading: string | null = null;
-  let currentSectionHeading: string | null = null;
-  let currentSubsectionHeading: string | null = null;
-
-  // Region types that contain visual content — original image must be used for these.
-  const VISUAL_REGION_TYPES = new Set(["illustration", "image", "map", "graphic", "advertisement"]);
 
   for (let i = 0; i < pageFiles.length; i++) {
     // Check before each page: deleted/cancelled → stop; pause requested → save progress and stop.
@@ -1553,330 +1984,295 @@ async function _runJob(jobId: number): Promise<number | null> {
 
     const pageNum = pageOffset + i + 1;
     const pageId = pageIds[i];
-    const pagePath = pageFiles[i];         // preprocessed (binarized/grayscale) — use for text stages
-    const rawPagePath = rawPageFiles[i];   // original full-colour — use for visual content stages
+    const pagePath = pageFiles[i];         // preprocessed (binarized/grayscale) — used for text OCR
+    const rawPagePath = rawPageFiles[i];   // original full-colour — used for layout_analysis, bbox_detection, and visual crops
+    const existingPage = existingPageMap.get(pageId);
+    const existingOcr = existingOcrMap.get(pageId);
+
     const stagesFailed: string[] = [];
     const stageErrors: Record<string, string> = {};
-    const stagesCompleted: string[] = [];
-    let ocrConfidence = 0;
-    let confidenceFromModel: number | null = null; // null = model didn't provide a score
-    let nativeSimilarity: number | null = null;
-    let bboxOverlapRatio: number | null = null;
-    let pageWhitespaceRatio: number | null = null;
-    let bboxCoverageRatio: number | null = null;
-    let ocrResultId: number | null = null;
-    let currentRawText: string | null = null; // set when OCR succeeds; used by content_break_detect
-    // Captured for pageJsonOutput assembly at the end of per-page processing
-    let finalOcrStructuredData: Record<string, unknown> | null = null;
-    let capturedStructuralBreaks: any[] = [];
-    let capturedContinuityFlags: any = null;
+    const stagesCompletedSet = new Set<string>(
+      Array.isArray((existingPage as any)?.stagesCompleted) ? ((existingPage as any).stagesCompleted as string[]) : [],
+    );
 
-    await updateIngestionJobStatus(jobId, { currentStage: "layout_analysis", processedPages });
+    let ocrConfidence = existingPage?.ocrConfidence ?? existingOcr?.confidence ?? 0;
+    let confidenceFromModel: number | null = existingPage?.ocrConfidence ?? existingOcr?.confidence ?? null;
+    let nativeSimilarity: number | null = existingOcr?.nativeSimilarity ?? null;
+    let bboxOverlapRatio: number | null = existingOcr?.bboxOverlapRatio ?? null;
+    let pageWhitespaceRatio: number | null = existingOcr?.pageWhitespaceRatio ?? null;
+    let bboxCoverageRatio: number | null = existingOcr?.bboxCoverageRatio ?? null;
+    let ocrResultId: number | null = existingOcr?.id ?? null;
+    let currentRawText: string | null = existingOcr?.rawText ?? null;
+    let finalOcrStructuredData: Record<string, unknown> | null =
+      (existingOcr?.structuredData as Record<string, unknown> | null) ?? null;
+    let capturedStructuralBreaks: any[] = Array.isArray(existingPage?.structuralBreaks)
+      ? (existingPage!.structuralBreaks as any[])
+      : [];
+    let capturedContinuityFlags: any = existingPage?.continuityFlags ?? null;
 
-    // Preprocessed image: used for layout, bbox, OCR, tabular (text clarity wins)
-    const imgPart = await imageContent(pagePath);
-    // Original image: lazily resolved below only when visual regions are detected
-    let origImgPart: Awaited<ReturnType<typeof imageContent>> | null = null;
+    let layoutData: Record<string, unknown> =
+      ((existingPage as any)?.layoutMetadata as Record<string, unknown> | null)
+      ?? (existingPage?.layoutType ? { layout_type: existingPage.layoutType, columns: detectedDocColumns } : {});
+    let regions: any[] = Array.isArray(existingPage?.contentRegions)
+      ? (existingPage!.contentRegions as any[])
+      : [];
+
+    await updateIngestionJobStatus(jobId, {
+      currentStage: activeStages[0] ?? "layout_analysis",
+      processedPages,
+    });
+
+    // Lazily load rawPagePath (for visual/layout/bbox stages) and pagePath (for text OCR)
+    const needsRawImage = activeStageSet.has("layout_analysis") || activeStageSet.has("bbox_detection");
+    const needsOcrImage = activeStageSet.has("ocr_extraction") || activeStageSet.has("tabular_extraction");
+    const rawImgPart = needsRawImage ? await imageContent(rawPagePath) : null;
+    const ocrImgPart = needsOcrImage
+      ? (rawPagePath === pagePath && rawImgPart ? rawImgPart : await imageContent(pagePath))
+      : null;
 
     await PAGE_LLM_SEMAPHORE.acquire();
-    console.log(`[Pipeline] Job ${jobId}: page ${pageNum} acquired LLM slot`);
+    console.log(`[Pipeline] Job ${jobId}: page ${pageNum} acquired LLM slot (activeStages: ${activeStages.join(", ")})`);
     try {
 
-    // layout_analysis + bbox_detection — run concurrently.
-    // Both stages read the same page image and are fully independent of each
-    // other, so they can occupy both Artificer slots simultaneously.  OCR then
-    // receives both results as context, improving multi-column extraction quality.
-    let layoutData: Record<string, unknown> = {};
-    let regions: any[] = [];
-
-    const layoutContent: UserContentPart[] = [imgPart, { type: "text", text: "Classify the layout type and structure of this page. Reply with ONLY a JSON object — start with { and end with }." }];
-    const bboxContent: UserContentPart[] = [imgPart, { type: "text", text: "Identify all distinct content regions on this page. Reply with ONLY a JSON object — start with { and end with }." }];
-
-    const layoutColumnHint = detectedDocColumns >= 2
-      ? `Native PDF text whitespace analysis detected ${detectedDocColumns} columns on this page.`
-      : undefined;
-
-    const [layoutSettled, bboxSettled] = await Promise.allSettled([
-      invokeStage("layout_analysis", layoutContent, layoutColumnHint, PROMPT_LAYOUT_ANALYSIS,
-        { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_LAYOUT, validateResult: assertLayoutInvokeResult }, { pageId, jobId })
-        .then(async r => {
-          const data = validateLayoutData(parseJsonResponse(r.content));
-          await updateDocumentPage(pageId, { layoutType: (data.layout_type as string) || undefined });
-          return data;
-        }),
-      invokeStage("bbox_detection", bboxContent, undefined, PROMPT_BBOX_DETECTION,
-        { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_BBOX, validateResult: assertBboxInvokeResult }, { pageId, jobId })
-        .then(async r => {
-          const data = parseJsonResponse(r.content);
-          const regs: any[] = validateBboxRegions(data);
-          await updateDocumentPage(pageId, { contentRegions: regs });
-          return regs;
-        }),
-    ]);
-
-    // Re-throw config errors (fatal — no provider or broken config)
-    for (const result of [layoutSettled, bboxSettled]) {
-      if (result.status === "rejected" && isConfigError(result.reason)) throw result.reason;
-    }
-
-    if (layoutSettled.status === "fulfilled") {
-      layoutData = layoutSettled.value;
-      stagesCompleted.push("layout_analysis");
-    } else {
-      stagesFailed.push("layout_analysis");
-      stageErrors["layout_analysis"] = layoutSettled.reason?.message ?? String(layoutSettled.reason);
-      console.warn(`[Pipeline] Job ${jobId} p${pageNum} layout_analysis: ${layoutSettled.reason?.message}`);
-    }
-
-    if (bboxSettled.status === "fulfilled") {
-      regions = bboxSettled.value;
-      stagesCompleted.push("bbox_detection");
-    } else {
-      stagesFailed.push("bbox_detection");
-      stageErrors["bbox_detection"] = bboxSettled.reason?.message ?? String(bboxSettled.reason);
-      console.warn(`[Pipeline] Job ${jobId} p${pageNum} bbox_detection: ${bboxSettled.reason?.message}`);
-    }
-
-    // ── bbox quality metrics ────────────────────────────────────────────────
-    // Computed from bbox geometry alone (overlap) and the page image (whitespace,
-    // coverage). Non-fatal: a failure skips these fields but does not block OCR.
-    if (regions.length > 0) {
+    // ── Stage 1 (Serial): layout_analysis on raw full-colour image ──────────
+    if (activeStageSet.has("layout_analysis") && rawImgPart) {
+      await updateIngestionJobStatus(jobId, { currentStage: "layout_analysis", processedPages });
+      const layoutContent: UserContentPart[] = [
+        rawImgPart,
+        { type: "text", text: "Classify the layout type and structure of this page. Reply with ONLY a JSON object — start with { and end with }." },
+      ];
+      const layoutColumnHint = detectedDocColumns >= 2
+        ? `Native PDF text whitespace analysis detected ${detectedDocColumns} columns on this page.`
+        : undefined;
       try {
-        bboxOverlapRatio = computeBboxOverlapRatio(regions);
-        const imgMetrics = await computePageImageMetrics(pagePath, regions);
-        pageWhitespaceRatio = imgMetrics.whitespaceRatio;
-        bboxCoverageRatio   = imgMetrics.bboxCoverageRatio;
-        console.log(
-          `[Pipeline] Job ${jobId} p${pageNum} bbox_metrics: ` +
-          `overlap=${Math.round(bboxOverlapRatio * 100)}% ` +
-          `whitespace=${Math.round(imgMetrics.whitespaceRatio * 100)}% ` +
-          `coverage=${Math.round(imgMetrics.bboxCoverageRatio * 100)}%`,
+        const r = await invokeStage(
+          "layout_analysis",
+          layoutContent,
+          layoutColumnHint,
+          PROMPT_LAYOUT_ANALYSIS,
+          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_LAYOUT, validateResult: assertLayoutInvokeResult },
+          { pageId, jobId },
         );
-      } catch (err: any) {
-        console.warn(`[Pipeline] Job ${jobId} p${pageNum} bbox_metrics failed (non-fatal): ${err.message}`);
-      }
-    }
-
-    // Lazily load the original full-colour image when the page contains visual
-    // content regions (illustrations, maps, etc.).  Any future stage that
-    // describes, captions, or extracts these regions MUST use origImgPart instead
-    // of imgPart so colour and fine detail are preserved.
-    // origImgPart is intentionally unused here — it is the pre-loaded handle for
-    // the upcoming image_extraction stage (see TODO: add image captioning stage).
-    const hasVisualRegions = regions.some((r: any) => VISUAL_REGION_TYPES.has(r.type));
-    if (hasVisualRegions && rawPagePath !== pagePath) {
-      origImgPart = await imageContent(rawPagePath);
-    }
-    void origImgPart; // acknowledged — consumed by future image_extraction stage
-
-    // ocr_extraction
-    try {
-      await updateIngestionJobStatus(jobId, { currentStage: "ocr_extraction" });
-      const columnCount = typeof layoutData.columns === "number" ? layoutData.columns : null;
-      const contextParts: string[] = [];
-      if (columnCount && columnCount > 1)
-        contextParts.push(`Layout analysis determined this page has ${columnCount} columns. Extract text from ALL columns in left-to-right, top-to-bottom reading order — do NOT stop after the first column.`);
-      if (regions.length > 0) {
-        const extractRegions = regions.filter((r: any) =>
-          TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type)
-        );
-        const skipRegions = regions.filter((r: any) =>
-          VISUAL_CONTENT_TYPES.has(r.type) || DECORATIVE_CONTENT_TYPES.has(r.type) || !r.type || r.type === "unknown"
-        );
-        const fmtRegion = (r: any, idx: number) => {
-          const seq = typeof r.sequence === "number" ? r.sequence : idx + 1;
-          const blockHint = TABULAR_CONTENT_TYPES.has(r.type) ? " → stat_line/paragraph blocks" : " → heading/paragraph/stat_line/rule_term blocks";
-          return `  [#${seq} ${r.type}${blockHint}] x:${r.bbox?.x ?? 0} y:${r.bbox?.y ?? 0} w:${r.bbox?.w ?? 0} h:${r.bbox?.h ?? 0}`;
-        };
-        const lines: string[] = ["CONTENT REGIONS — extract in reading-order sequence:"];
-        extractRegions.forEach((r: any, i: number) => lines.push(fmtRegion(r, i)));
-        if (skipRegions.length > 0) {
-          lines.push("\nSKIP — do NOT extract text from these regions:");
-          skipRegions.forEach((r: any, i: number) => {
-            const seq = typeof r.sequence === "number" ? r.sequence : i + 1;
-            lines.push(`  [${r.type ?? "unknown"}] x:${r.bbox?.x ?? 0} y:${r.bbox?.y ?? 0} w:${r.bbox?.w ?? 0} h:${r.bbox?.h ?? 0}`);
-            void seq;
-          });
-        }
-        lines.push("\nEach extract region maps to one or more content_blocks in the output, in sequence order.");
-        contextParts.push(lines.join("\n"));
-      }
-      const nativeText = nativePageTexts[i];
-      if (nativeText)
-        contextParts.push(`--- Native PDF text (ground-truth reference) ---\n${nativeText.slice(0, 6000)}\n--- End native PDF text ---`);
-      const regionContext = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
-      const ocrContent: UserContentPart[] = [imgPart, { type: "text", text: "Extract all readable text from this page in reading order. Reply with ONLY a JSON object — start with { and end with }." }];
-      const r = await invokeStage("ocr_extraction", ocrContent, regionContext, PROMPT_OCR_EXTRACTION,
-        { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_OCR }, { pageId, jobId });
-      const data = coerceOcrData(parseJsonResponse(r.content));
-      confidenceFromModel = typeof data.confidence === "number" ? data.confidence : null;
-
-      // Rescue confidence from responses where the JSON parser lost the trailing
-      // field due to truncation (confidence was the last key before this fix).
-      if (confidenceFromModel === null) {
-        const m = r.content.match(/"confidence"\s*:\s*(\d+)/);
-        if (m) {
-          const v = parseInt(m[1], 10);
-          if (v >= 0 && v <= 100) confidenceFromModel = v;
-        }
-      }
-      ocrConfidence = confidenceFromModel ?? 0;
-
-      currentRawText = buildRawText(data);
-
-      // Heuristic fallback when the model genuinely omitted confidence and
-      // regex rescue also failed.  Capped at 74 so these pages always route
-      // through HITL review (threshold is 80).
-      if (confidenceFromModel === null) {
-        confidenceFromModel = estimateOcrConfidence(data, currentRawText);
-        ocrConfidence = confidenceFromModel;
-        console.warn(`[Pipeline] Job ${jobId} p${pageNum}: OCR model omitted confidence, heuristic: ${confidenceFromModel}%`);
-      }
-      const nt = nativePageTexts[i];
-      // Skip similarity when buildRawText produced empty or JSON-like output
-      // (indicates the model returned a non-standard schema — garbage-in would
-      // produce misleadingly low F1 scores and trigger spurious HITL flags).
-      const rawIsUsable = currentRawText.length > 0 && !currentRawText.startsWith("{");
-      if (nt !== null && rawIsUsable) {
-        const { similarity, sizeRatio } = nativeTextSimilarity(nt, currentRawText);
-        nativeSimilarity = similarity;
-        console.log(
-          `[Pipeline] Job ${jobId} p${pageNum} native similarity: ` +
-          `${Math.round(similarity * 100)}% (size ratio: ${Math.round(sizeRatio * 100)}%)`
-        );
-      } else {
-        nativeSimilarity = null;
-      }
-      const ocrResult = await createOcrResult({
-        pageId,
-        structuredData: data,
-        rawText: currentRawText,
-        markdownText: buildMarkdownText(data),
-        normalisedText: normaliseText(buildCleanText(data)),
-        confidence: ocrConfidence,
-        nativeSimilarity,
-        bboxOverlapRatio,
-        pageWhitespaceRatio,
-        bboxCoverageRatio,
-        status: "pass1_complete",
-        pass1Model: r.model,
-        auditLog: [{ timestamp: new Date().toISOString(), action: "pass1", model: r.model }],
-      } as any);
-      ocrResultId = ocrResult.id;
-
-      finalOcrStructuredData = data;
-      stagesCompleted.push("ocr_extraction");
-      const printedPageLabel = extractPrintedPageLabel(data);
-      await updateDocumentPage(pageId, {
-        ocrCompleted: true,
-        // Store null when the model didn't return a confidence score so the UI
-        // shows "N/A" rather than a misleading red "0%".
-        ocrConfidence: confidenceFromModel,
-        printedPageLabel: printedPageLabel ?? "[unnumbered]",
-      });
-    } catch (err: any) {
-      if (isConfigError(err)) throw err; // fatal — halt job
-      stagesFailed.push("ocr_extraction");
-      stageErrors["ocr_extraction"] = err.message ?? String(err);
-      console.warn(`[Pipeline] Job ${jobId} p${pageNum} ocr_extraction: ${err.message}`);
-      const ocrResult = await createOcrResult({ pageId, status: "failed", confidence: 0 });
-      ocrResultId = ocrResult.id;
-    }
-
-    // ── content_break_detect ────────────────────────────────────────────────
-    // Text-only stage — runs only when OCR produced text. Not critical: failures
-    // are logged but do not add to stagesFailed and do not trigger HITL.
-    if (currentRawText !== null) {
-      try {
-        await updateIngestionJobStatus(jobId, { currentStage: "content_break_detect" });
-        // prevRawText still holds the PREVIOUS page's text here — we advance it below.
-        const prevTail = prevRawText
-          ? `Previous page ends with:\n${prevRawText.slice(-400).trim()}`
-          : "";
-        const cbText = [
-          prevTail,
-          `Current page text (page ${pageNum}):\n${currentRawText}`,
-          "Analyse this page for structural breaks and cross-page continuity. Reply with ONLY a JSON object — start with { and end with }.",
-        ].filter(Boolean).join("\n\n");
-        const cbContent: UserContentPart[] = [{ type: "text", text: cbText }];
-        const cbResult = await invokeStage("content_break_detect", cbContent, undefined, PROMPT_CONTENT_BREAK_DETECT,
-          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_CONTENT_BREAK }, { pageId, jobId });
-        const cbData = parseJsonResponse(cbResult.content);
-
-        const contObj = cbData.continuity as any;
-        const breaks: any[] = Array.isArray(cbData.structural_breaks) ? cbData.structural_breaks : [];
-
-        capturedStructuralBreaks = breaks.map((b: any) => ({
-          breakType: b.break_type,
-          headingText: b.heading_text ?? "",
-          position: b.position ?? 1,
-        }));
-        if (contObj) {
-          capturedContinuityFlags = {
-            continuesFromPreviousPage:        !!contObj.continues_from_previous_page,
-            continuesToNextPage:              !!contObj.continues_to_next_page,
-            midSentenceBreakAtEnd:            !!contObj.mid_sentence_break_at_end,
-            sectionContinuesFromPreviousPage: !!contObj.section_continues_from_previous_page,
-          };
-        }
+        layoutData = validateLayoutData(parseJsonResponse(r.content));
+        stagesCompletedSet.add("layout_analysis");
         await updateDocumentPage(pageId, {
-          ...(capturedContinuityFlags ? { continuityFlags: capturedContinuityFlags } : {}),
-          structuralBreaks: capturedStructuralBreaks,
-        });
-        stagesCompleted.push("content_break_detect");
-
-        // Advance running section context — later pages inherit the deepest heading seen so far.
-        // A chapter break resets section/subsection; a section break resets subsection only.
-        for (const brk of capturedStructuralBreaks) {
-          if (brk.breakType === "chapter") {
-            currentChapterHeading = brk.headingText || null;
-            currentSectionHeading = null;
-            currentSubsectionHeading = null;
-          } else if (brk.breakType === "section") {
-            currentSectionHeading = brk.headingText || null;
-            currentSubsectionHeading = null;
-          } else if (brk.breakType === "subsection") {
-            currentSubsectionHeading = brk.headingText || null;
-          }
-        }
-
-        // Skeleton contentSummaries records — boundaries resolved after all pages are done.
-        // Only valid structural hierarchy types are persisted; anything else (list, table,
-        // figure, sidebar, etc.) is silently dropped — these are content elements, not
-        // document-structure nodes.
-        const VALID_STRUCTURAL_TYPES = new Set(["chapter", "section", "subsection", "appendix"]);
-        for (const brk of breaks) {
-          if (brk.break_type && VALID_STRUCTURAL_TYPES.has(brk.break_type)) {
-            await createContentSummary({
-              documentId,
-              levelType: brk.break_type,
-              headingText: brk.heading_text ?? null,
-              startPageId: pageId,
-              startPageNumber: pageNum,
-            });
-          }
-        }
+          layoutType: (layoutData.layout_type as string) || undefined,
+          layoutMetadata: layoutData,
+          stagesCompleted: Array.from(stagesCompletedSet),
+        } as any);
       } catch (err: any) {
         if (isConfigError(err)) throw err;
-        console.warn(`[Pipeline] Job ${jobId} p${pageNum} content_break_detect: ${err.message}`);
+        stagesFailed.push("layout_analysis");
+        stageErrors["layout_analysis"] = err?.message ?? String(err);
+        console.warn(`[Pipeline] Job ${jobId} p${pageNum} layout_analysis: ${err?.message}`);
       }
-      // Advance so next page's content_break_detect gets THIS page as its prevRawText,
-      // and so pageJsonOutput can embed the tail as cross-page continuation context.
-      prevRawText = currentRawText;
-      prevPageTailText = currentRawText.slice(-500);
     }
 
-    // ── tabular_extraction ──────────────────────────────────────────────────
-    // Runs when layout analysis or bbox detection found table/stat-block content.
-    // When bbox regions are available each table/stat_block region is cropped and
-    // extracted independently — the model sees only the relevant region, eliminating
-    // bleed from adjacent text and multi-column interleaving.
-    // Not critical: failures are logged but do not trigger HITL.
-    const hasTableContent = layoutData.has_table === true
-      || regions.some((r: any) => r.type === "table" || r.type === "stat_block");
-    if (hasTableContent && ocrResultId !== null) {
+    // ── Stage 2 (Serial after layout_analysis): bbox_detection on raw image ─
+    if (activeStageSet.has("bbox_detection") && rawImgPart) {
+      await updateIngestionJobStatus(jobId, { currentStage: "bbox_detection", processedPages });
+      const bboxContent: UserContentPart[] = [
+        rawImgPart,
+        { type: "text", text: "Identify all distinct content regions on this page. Reply with ONLY a JSON object — start with { and end with }." },
+      ];
+      const bboxContext = buildLayoutContextForBbox(layoutData, detectedDocColumns);
       try {
-        await updateIngestionJobStatus(jobId, { currentStage: "tabular_extraction" });
+        const r = await invokeStage(
+          "bbox_detection",
+          bboxContent,
+          bboxContext,
+          PROMPT_BBOX_DETECTION,
+          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_BBOX, validateResult: assertBboxInvokeResult },
+          { pageId, jobId },
+        );
+        const data = parseJsonResponse(r.content);
+        regions = validateBboxRegions(data);
+        // Deterministic child_image_extraction: crop illustration/map/graphic/diagram regions from full-colour rawPagePath
+        await extractVisualRegionAssets(rawPagePath, pagesDir, pageNum, regions);
+        stagesCompletedSet.add("bbox_detection");
+        await updateDocumentPage(pageId, {
+          contentRegions: regions,
+          stagesCompleted: Array.from(stagesCompletedSet),
+        } as any);
+      } catch (err: any) {
+        if (isConfigError(err)) throw err;
+        stagesFailed.push("bbox_detection");
+        stageErrors["bbox_detection"] = err?.message ?? String(err);
+        console.warn(`[Pipeline] Job ${jobId} p${pageNum} bbox_detection: ${err?.message}`);
+      }
+
+      // Compute deterministic bbox quality metrics whenever bbox_detection runs
+      if (regions.length > 0) {
+        try {
+          bboxOverlapRatio = computeBboxOverlapRatio(regions);
+          const imgMetrics = await computePageImageMetrics(pagePath, regions);
+          pageWhitespaceRatio = imgMetrics.whitespaceRatio;
+          bboxCoverageRatio   = imgMetrics.bboxCoverageRatio;
+          console.log(
+            `[Pipeline] Job ${jobId} p${pageNum} bbox_metrics: ` +
+            `overlap=${Math.round(bboxOverlapRatio * 100)}% ` +
+            `whitespace=${Math.round(imgMetrics.whitespaceRatio * 100)}% ` +
+            `coverage=${Math.round(imgMetrics.bboxCoverageRatio * 100)}%`,
+          );
+          if (ocrResultId !== null) {
+            await updateOcrResult(ocrResultId, {
+              bboxOverlapRatio,
+              pageWhitespaceRatio,
+              bboxCoverageRatio,
+            } as any);
+          }
+        } catch (err: any) {
+          console.warn(`[Pipeline] Job ${jobId} p${pageNum} bbox_metrics failed (non-fatal): ${err.message}`);
+        }
+      }
+    }
+
+    // ── Stage 3: ocr_extraction ─────────────────────────────────────────────
+    if (activeStageSet.has("ocr_extraction") && ocrImgPart) {
+      try {
+        await updateIngestionJobStatus(jobId, { currentStage: "ocr_extraction", processedPages });
+        const columnCount = typeof layoutData.columns === "number" ? layoutData.columns : null;
+        const contextParts: string[] = [];
+        if (columnCount && columnCount > 1) {
+          contextParts.push(`Layout analysis determined this page has ${columnCount} columns (layout_type: ${layoutData.layout_type ?? "body_text"}). Extract text from ALL columns in left-to-right, top-to-bottom reading order — do NOT stop after the first column.`);
+        }
+        if (regions.length > 0) {
+          const extractRegions = regions.filter((r: any) =>
+            TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type) || ENVELOPE_CONTENT_TYPES.has(r.type)
+          );
+          const skipRegions = regions.filter((r: any) =>
+            VISUAL_CONTENT_TYPES.has(r.type) || r.type === "advertisement" || !r.type || r.type === "unknown"
+          );
+          const fmtRegion = (r: any, idx: number) => {
+            const seq = typeof r.sequence === "number" ? r.sequence : idx + 1;
+            const blockHint = ENVELOPE_CONTENT_TYPES.has(r.type)
+              ? ` → ${r.type} block (extract running chapter/section header, footer continuation notices, and printed page number)`
+              : TABULAR_CONTENT_TYPES.has(r.type)
+                ? " → stat_line/paragraph blocks"
+                : " → heading/paragraph/stat_line/rule_term blocks";
+            return `  [#${seq} ${r.type}${blockHint}] x:${r.bbox?.x ?? 0} y:${r.bbox?.y ?? 0} w:${r.bbox?.w ?? 0} h:${r.bbox?.h ?? 0}`;
+          };
+          const lines: string[] = ["CONTENT REGIONS — extract in reading-order sequence:"];
+          extractRegions.forEach((r: any, i: number) => lines.push(fmtRegion(r, i)));
+          if (skipRegions.length > 0) {
+            lines.push("\nSKIP — do NOT extract text from these regions:");
+            skipRegions.forEach((r: any) => {
+              lines.push(`  [${r.type ?? "unknown"}] x:${r.bbox?.x ?? 0} y:${r.bbox?.y ?? 0} w:${r.bbox?.w ?? 0} h:${r.bbox?.h ?? 0}`);
+            });
+          }
+          lines.push("\nEach extract region maps to one or more content_blocks in the output, in sequence order.");
+          contextParts.push(lines.join("\n"));
+        }
+        const nativeText = nativePageTexts[i];
+        if (nativeText) {
+          contextParts.push(`--- Native PDF text (ground-truth reference) ---\n${nativeText.slice(0, 6000)}\n--- End native PDF text ---`);
+        }
+        const regionContext = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
+        const ocrContent: UserContentPart[] = [
+          ocrImgPart,
+          { type: "text", text: "Extract all readable text from this page in reading order. Reply with ONLY a JSON object — start with { and end with }." },
+        ];
+        const r = await invokeStage("ocr_extraction", ocrContent, regionContext, PROMPT_OCR_EXTRACTION,
+          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_OCR }, { pageId, jobId });
+        const data = coerceOcrData(parseJsonResponse(r.content));
+        confidenceFromModel = typeof data.confidence === "number" ? data.confidence : null;
+
+        if (confidenceFromModel === null) {
+          const m = r.content.match(/"confidence"\s*:\s*(\d+)/);
+          if (m) {
+            const v = parseInt(m[1], 10);
+            if (v >= 0 && v <= 100) confidenceFromModel = v;
+          }
+        }
+        ocrConfidence = confidenceFromModel ?? 0;
+
+        currentRawText = buildRawText(data);
+
+        if (confidenceFromModel === null) {
+          confidenceFromModel = estimateOcrConfidence(data, currentRawText);
+          ocrConfidence = confidenceFromModel;
+          console.warn(`[Pipeline] Job ${jobId} p${pageNum}: OCR model omitted confidence, heuristic: ${confidenceFromModel}%`);
+        }
+        const nt = nativePageTexts[i];
+        const rawIsUsable = currentRawText.length > 0 && !currentRawText.startsWith("{");
+        if (nt !== null && rawIsUsable) {
+          const { similarity, sizeRatio } = nativeTextSimilarity(nt, currentRawText);
+          nativeSimilarity = similarity;
+          console.log(
+            `[Pipeline] Job ${jobId} p${pageNum} native similarity: ` +
+            `${Math.round(similarity * 100)}% (size ratio: ${Math.round(sizeRatio * 100)}%)`
+          );
+        } else {
+          nativeSimilarity = null;
+        }
+
+        if (ocrResultId !== null) {
+          await updateOcrResult(ocrResultId, {
+            structuredData: data,
+            layoutMetadata: layoutData,
+            rawText: currentRawText,
+            markdownText: buildMarkdownText(data),
+            normalisedText: normaliseText(buildCleanText(data)),
+            confidence: ocrConfidence,
+            nativeSimilarity,
+            bboxOverlapRatio,
+            pageWhitespaceRatio,
+            bboxCoverageRatio,
+            status: "pass1_complete",
+            pass1Model: r.model,
+            auditLog: [...((existingOcr?.auditLog as any[]) ?? []), { timestamp: new Date().toISOString(), action: "pass1", model: r.model }],
+          } as any);
+        } else {
+          const ocrResult = await createOcrResult({
+            pageId,
+            structuredData: data,
+            layoutMetadata: layoutData,
+            rawText: currentRawText,
+            markdownText: buildMarkdownText(data),
+            normalisedText: normaliseText(buildCleanText(data)),
+            confidence: ocrConfidence,
+            nativeSimilarity,
+            bboxOverlapRatio,
+            pageWhitespaceRatio,
+            bboxCoverageRatio,
+            status: "pass1_complete",
+            pass1Model: r.model,
+            auditLog: [{ timestamp: new Date().toISOString(), action: "pass1", model: r.model }],
+          } as any);
+          ocrResultId = ocrResult.id;
+        }
+
+        finalOcrStructuredData = data;
+        stagesCompletedSet.add("ocr_extraction");
+        const envelope = extractPageEnvelope(data, regions);
+        if (envelope.runningHeader) layoutData.running_header = envelope.runningHeader;
+        if (envelope.runningFooter) layoutData.running_footer = envelope.runningFooter;
+        await updateDocumentPage(pageId, {
+          ocrCompleted: true,
+          ocrConfidence: confidenceFromModel,
+          printedPageLabel: envelope.printedPageLabel ?? existingPage?.printedPageLabel ?? "[unnumbered]",
+          layoutMetadata: layoutData,
+          stagesCompleted: Array.from(stagesCompletedSet),
+        } as any);
+      } catch (err: any) {
+        if (isConfigError(err)) throw err;
+        stagesFailed.push("ocr_extraction");
+        stageErrors["ocr_extraction"] = err.message ?? String(err);
+        console.warn(`[Pipeline] Job ${jobId} p${pageNum} ocr_extraction: ${err.message}`);
+        if (ocrResultId === null) {
+          const ocrResult = await createOcrResult({ pageId, status: "failed", confidence: 0 });
+          ocrResultId = ocrResult.id;
+        }
+      }
+    }
+
+    // ── Stage 4: tabular_extraction ─────────────────────────────────────────
+    const hasTableContent = layoutData.has_table === true
+      || layoutData.has_stat_block === true
+      || regions.some((r: any) => r.type === "table" || r.type === "stat_block");
+    if (activeStageSet.has("tabular_extraction") && hasTableContent) {
+      try {
+        await updateIngestionJobStatus(jobId, { currentStage: "tabular_extraction", processedPages });
         const tableRegions = regions.filter((r: any) => r.type === "table" || r.type === "stat_block");
         const nativeTextForTable = nativePageTexts[i];
         const nativeCtx = nativeTextForTable
@@ -1885,9 +2281,9 @@ async function _runJob(jobId: number): Promise<number | null> {
 
         const allExtractedTables: any[] = [];
         const tabModels: string[] = [];
+        let regionsUpdatedWithTables = false;
 
         if (tableRegions.length > 0) {
-          // Per-region: crop each bbox and extract the table/stat_block independently.
           for (const region of tableRegions) {
             try {
               const seq: number | undefined = typeof region.sequence === "number" ? region.sequence : undefined;
@@ -1902,18 +2298,18 @@ async function _runJob(jobId: number): Promise<number | null> {
                 { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_TABULAR }, { pageId, jobId });
               tabModels.push(tabResult.model);
               const tabData = parseJsonResponse(tabResult.content);
-              // Propagate the bbox sequence to the result so mergeTabularExtraction can order correctly.
               if (seq !== undefined && !tabData.region_sequence) (tabData as any).region_sequence = seq;
+              region.extractedTable = tabData;
+              regionsUpdatedWithTables = true;
               allExtractedTables.push(...normaliseTabularData(tabData));
             } catch (regionErr: any) {
-              if (isConfigError(regionErr)) throw regionErr; // propagate — stage not configured
+              if (isConfigError(regionErr)) throw regionErr;
               console.warn(`[Pipeline] Job ${jobId} p${pageNum} tabular_extraction region: ${regionErr.message}`);
             }
           }
-        } else {
-          // No bbox regions (bbox_detection skipped or found none) — fall back to full-page extraction.
+        } else if (ocrImgPart) {
           const tabContent: UserContentPart[] = [
-            imgPart,
+            ocrImgPart,
             { type: "text", text: "Extract ALL tables and stat blocks from this page with complete accuracy. Reply with ONLY a JSON object — start with { and end with }." },
           ];
           const tabResult = await invokeStage("tabular_extraction", tabContent, nativeCtx, PROMPT_TABULAR_EXTRACTION,
@@ -1922,14 +2318,15 @@ async function _runJob(jobId: number): Promise<number | null> {
           allExtractedTables.push(...normaliseTabularData(parseJsonResponse(tabResult.content)));
         }
 
-        if (allExtractedTables.length > 0) {
+        if (allExtractedTables.length > 0 && ocrResultId !== null) {
           const existing = await getOcrResultByPageId(pageId);
           if (existing?.structuredData) {
             const mergedData = mergeTabularExtraction(existing.structuredData, allExtractedTables);
             finalOcrStructuredData = mergedData;
+            currentRawText = buildRawText(mergedData);
             await updateOcrResult(existing.id, {
               structuredData: mergedData,
-              rawText: buildRawText(mergedData),
+              rawText: currentRawText,
               markdownText: buildMarkdownText(mergedData),
               normalisedText: normaliseText(buildCleanText(mergedData)),
               auditLog: [...((existing.auditLog as any[]) ?? []),
@@ -1937,10 +2334,13 @@ async function _runJob(jobId: number): Promise<number | null> {
             } as any);
           }
         }
-        stagesCompleted.push("tabular_extraction");
+        stagesCompletedSet.add("tabular_extraction");
+        await updateDocumentPage(pageId, {
+          ...(regionsUpdatedWithTables ? { contentRegions: regions } : {}),
+          stagesCompleted: Array.from(stagesCompletedSet),
+        } as any);
       } catch (err: any) {
         if (isConfigError(err)) {
-          // tabular_extraction is optional — a missing inscription means "skip table enhancement"
           console.warn(`[Pipeline] Job ${jobId} p${pageNum} tabular_extraction: not configured, skipping table extraction`);
         } else {
           console.warn(`[Pipeline] Job ${jobId} p${pageNum} tabular_extraction: ${err.message}`);
@@ -1948,14 +2348,131 @@ async function _runJob(jobId: number): Promise<number | null> {
       }
     }
 
+    // ── Stage 5: content_break_detect (Magazine Jump & Hierarchy Aware) ─────
+    const currentEnvelope = extractPageEnvelope(finalOcrStructuredData ?? {}, regions);
+    if (!currentEnvelope.runningHeader && typeof layoutData.running_header === "string") {
+      currentEnvelope.runningHeader = layoutData.running_header;
+    }
+    if (!currentEnvelope.runningFooter && typeof layoutData.running_footer === "string") {
+      currentEnvelope.runningFooter = layoutData.running_footer;
+    }
+
+    if (activeStageSet.has("content_break_detect") && (currentRawText !== null || nativePageTexts[i] !== null)) {
+      const effectivePageText = currentRawText ?? nativePageTexts[i] ?? "";
+      try {
+        await updateIngestionJobStatus(jobId, { currentStage: "content_break_detect", processedPages });
+        const printedLabel = currentEnvelope.printedPageLabel
+          ?? existingPage?.printedPageLabel
+          ?? null;
+        const { text: cbText, jumpHints } = buildContentBreakInput({
+          pageNum,
+          printedPageLabel: printedLabel,
+          documentTitle: latestDocRecord?.title ?? latestDocRecord?.filename ?? null,
+          documentType: latestDocRecord?.documentType ?? null,
+          prevRawText,
+          currentRawText: effectivePageText,
+          structuredData: finalOcrStructuredData,
+          regions,
+          nativeText: nativePageTexts[i],
+          runningContext: {
+            chapter: currentChapterHeading,
+            section: currentSectionHeading,
+            subsection: currentSubsectionHeading,
+          },
+          prevEnvelope: prevPageEnvelope,
+          currentEnvelope,
+        });
+
+        const cbContent: UserContentPart[] = [{ type: "text", text: cbText }];
+        const cbResult = await invokeStage("content_break_detect", cbContent, undefined, PROMPT_CONTENT_BREAK_DETECT,
+          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_CONTENT_BREAK }, { pageId, jobId });
+        const cbData = parseJsonResponse(cbResult.content);
+
+        const contObj = (cbData.continuity ?? {}) as any;
+        const breaks: any[] = Array.isArray(cbData.structural_breaks) ? cbData.structural_breaks : [];
+
+        capturedStructuralBreaks = breaks.map((b: any) => ({
+          breakType: b.break_type,
+          headingText: b.heading_text ?? "",
+          position: b.position ?? b.position_in_reading_order ?? 1,
+          author: b.author ?? null,
+          isContinuationLanding: Boolean(b.is_continuation_landing || /\b(?:continued|cont(?:'d|\.)?)\b/i.test(b.heading_text ?? "")),
+          continuedFromPrintedPage: b.continued_from_printed_page ?? jumpHints.continuedFromPrintedPage ?? null,
+        }));
+
+        const continuesToPrinted = contObj.continues_to_printed_page ?? jumpHints.continuesToPrintedPage ?? null;
+        const continuedFromPrinted = contObj.continued_from_printed_page ?? jumpHints.continuedFromPrintedPage ?? null;
+        const markerText = contObj.continuation_marker_text ?? jumpHints.continuationMarkerText ?? null;
+
+        capturedContinuityFlags = {
+          continuesFromPreviousPage:        !!contObj.continues_from_previous_page,
+          continuesToNextPage:              !!contObj.continues_to_next_page && !continuesToPrinted,
+          continuesToPrintedPage:           continuesToPrinted ? String(continuesToPrinted) : null,
+          continuedFromPrintedPage:         continuedFromPrinted ? String(continuedFromPrinted) : null,
+          continuationMarkerText:           markerText ? String(markerText) : null,
+          midSentenceBreakAtEnd:            !!contObj.mid_sentence_break_at_end || Boolean(continuesToPrinted),
+          sectionContinuesFromPreviousPage: !!contObj.section_continues_from_previous_page,
+        };
+
+        stagesCompletedSet.add("content_break_detect");
+        await updateDocumentPage(pageId, {
+          continuityFlags: capturedContinuityFlags,
+          structuralBreaks: capturedStructuralBreaks,
+          stagesCompleted: Array.from(stagesCompletedSet),
+        } as any);
+
+        // Advance running section context
+        for (const brk of capturedStructuralBreaks) {
+          if (brk.breakType === "chapter") {
+            currentChapterHeading = brk.headingText || null;
+            currentSectionHeading = null;
+            currentSubsectionHeading = null;
+          } else if (brk.breakType === "section") {
+            currentSectionHeading = brk.headingText || null;
+            currentSubsectionHeading = null;
+          } else if (brk.breakType === "subsection") {
+            currentSubsectionHeading = brk.headingText || null;
+          }
+        }
+
+        const VALID_STRUCTURAL_TYPES = new Set(["chapter", "section", "subsection", "appendix"]);
+        for (const brk of capturedStructuralBreaks) {
+          if (brk.breakType && VALID_STRUCTURAL_TYPES.has(brk.breakType)) {
+            await createContentSummary({
+              documentId,
+              levelType: brk.breakType,
+              headingText: brk.headingText ?? null,
+              startPageId: pageId,
+              startPageNumber: pageNum,
+            });
+          }
+        }
+      } catch (err: any) {
+        if (isConfigError(err)) throw err;
+        console.warn(`[Pipeline] Job ${jobId} p${pageNum} content_break_detect: ${err.message}`);
+      }
+      prevRawText = effectivePageText;
+      prevPageTailText = effectivePageText.slice(-500);
+      prevPageEnvelope = {
+        runningHeader: currentEnvelope.runningHeader,
+        runningFooter: currentEnvelope.runningFooter,
+      };
+    } else if (currentRawText) {
+      prevRawText = currentRawText;
+      prevPageTailText = currentRawText.slice(-500);
+      prevPageEnvelope = {
+        runningHeader: currentEnvelope.runningHeader,
+        runningFooter: currentEnvelope.runningFooter,
+      };
+    }
+
+    const stagesCompleted = Array.from(stagesCompletedSet);
+
     // ── Assemble pageJsonOutput ─────────────────────────────────────────────
-    // Written to documentPages.pageJsonOutput so the full structured result is
-    // available for document export, RAG, and downstream consumers without
-    // having to join across pages + ocrResults + structural tables.
     await updateDocumentPage(pageId, {
       pageJsonOutput: buildPageJsonOutput({
         pageNumber: pageNum,
-        printedPageLabel: extractPrintedPageLabel(finalOcrStructuredData ?? {}) ?? null,
+        printedPageLabel: extractPrintedPageLabel(finalOcrStructuredData ?? {}) ?? existingPage?.printedPageLabel ?? null,
         layoutData,
         regions,
         structuredData: finalOcrStructuredData,
@@ -1975,27 +2492,17 @@ async function _runJob(jobId: number): Promise<number | null> {
       }),
     });
 
-    // Queue for HITL review.  Priority order of signals:
-    //   1. Stage failures (always → HITL)
-    //   2. Low model confidence — primary quality gate
-    //   3. High bbox overlap — region detection produced overlapping/redundant boxes
-    //   4. Poor bbox coverage — significant page content is outside all bboxes
-    //      (suppressed when page is mostly whitespace: covers/dividers have no regions)
-    //   5. Native-text divergence — informational; retained as a secondary flag but
-    //      no longer the primary trigger (native PDF text can be corrupted by font
-    //      encoding bugs in old typeset documents, making it an unreliable reference)
-    const isMultiColumnLayout = ["two_column", "three_column", "mixed"].includes(
+    const isMultiColumnLayout = ["two_column", "three_column", "mixed", "periodical_mixed"].includes(
       layoutData.layout_type as string,
     ) || (layoutData.columns as number ?? 1) >= 2
       || detectedDocColumns >= 2;
 
-    const lowConfidence   = confidenceFromModel !== null && ocrConfidence < HITL_CONFIDENCE_THRESHOLD;
-    const highBboxOverlap = bboxOverlapRatio !== null && bboxOverlapRatio > BBOX_OVERLAP_THRESHOLD;
-    // Only flag poor coverage when the page has meaningful content (not a blank/cover page)
+    const lowConfidence   = activeStageSet.has("ocr_extraction") && confidenceFromModel !== null && ocrConfidence < HITL_CONFIDENCE_THRESHOLD;
+    const highBboxOverlap = activeStageSet.has("bbox_detection") && bboxOverlapRatio !== null && bboxOverlapRatio > BBOX_OVERLAP_THRESHOLD;
     const pageHasContent  = pageWhitespaceRatio === null || pageWhitespaceRatio < 0.85;
-    const poorBboxCoverage = bboxCoverageRatio !== null && pageHasContent && bboxCoverageRatio < BBOX_COVERAGE_THRESHOLD;
-    // Native similarity is kept as informational only — don't trigger HITL on it alone
-    const poorNativeAlignment = !isMultiColumnLayout
+    const poorBboxCoverage = activeStageSet.has("bbox_detection") && bboxCoverageRatio !== null && pageHasContent && bboxCoverageRatio < BBOX_COVERAGE_THRESHOLD;
+    const poorNativeAlignment = activeStageSet.has("ocr_extraction")
+      && !isMultiColumnLayout
       && nativeSimilarity !== null
       && nativeSimilarity < NATIVE_SIMILARITY_THRESHOLD;
 
@@ -2003,8 +2510,6 @@ async function _runJob(jobId: number): Promise<number | null> {
     if (needsHitl) {
       const reasonParts: string[] = [`Page ${pageNum} of ${totalDocPages}`];
       if (stagesFailed.length > 0) {
-        // Include the actual error message (first 200 chars) so operators can
-        // see why without digging through server logs.
         const failDetail = stagesFailed
           .map(s => stageErrors[s] ? `${s} (${stageErrors[s].slice(0, 200)})` : s)
           .join(", ");
@@ -2014,11 +2519,6 @@ async function _runJob(jobId: number): Promise<number | null> {
       if (highBboxOverlap) reasonParts.push(`high bbox overlap: ${Math.round(bboxOverlapRatio! * 100)}%`);
       if (poorBboxCoverage) reasonParts.push(`poor bbox coverage: ${Math.round(bboxCoverageRatio! * 100)}% of content covered`);
       if (poorNativeAlignment) reasonParts.push(`native text divergence: ${Math.round(nativeSimilarity! * 100)}% similarity`);
-      // Detect whether all stage failures are due to provider exhaustion (all
-      // configured LLM providers failed/circuit-broke).  These pages produced no
-      // OCR output and need infrastructure recovery, not human review — they get a
-      // dedicated flagCategory and are NOT auto-retried (retrying immediately with
-      // the same downed providers would just loop).
       const isProviderExhaustion = stagesFailed.length > 0
         && stagesFailed.every(s => stageErrors[s]?.includes("All configured providers failed"));
       const resolvedCategory = isProviderExhaustion ? "provider_exhausted"
@@ -2037,10 +2537,6 @@ async function _runJob(jobId: number): Promise<number | null> {
           || (confidenceFromModel !== null && ocrConfidence < 50)
           || (poorBboxCoverage && bboxCoverageRatio! < 0.2) ? "high" : "medium",
       });
-      // Auto-retry pages that had OCR stage failures — covers transient LLM errors
-      // (timeouts, malformed JSON) without operator intervention.
-      // Provider exhaustion is excluded: retrying immediately while all providers
-      // are down just fails again; use bulk retry from the dashboard instead.
       if (stagesFailed.includes("ocr_extraction") && !isProviderExhaustion) {
         enqueuePageRetry(
           pageId,
@@ -2068,58 +2564,53 @@ async function _runJob(jobId: number): Promise<number | null> {
     ? Math.round(confidences.reduce((a, b) => a + b, 0) / confidences.length)
     : 0;
 
-  await updateDocument(documentId, {
-    // Accumulate across blocks: offset + this block's count
-    processedPages: pageOffset + processedPages,
-    avgConfidence,
-    // Use true PDF page count when known; fall back to running high-water mark
-    totalPages: isFinite(totalDocPages) ? totalDocPages : pageOffset + pageFiles.length,
-    status: "hitl_required",
-  });
-
   const nextOffset = pageOffset + pageFiles.length;
   const hasMore = nextOffset < totalDocPages;
+  const lastExecutedStage = activeStages[activeStages.length - 1] ?? "layout_analysis";
 
-  await updateIngestionJobStatus(jobId, {
-    status: "review",
-    processedPages,
+  await updateDocument(documentId, {
+    processedPages: Math.max(docRecord?.processedPages ?? 0, pageOffset + processedPages),
     avgConfidence,
-    completedAt: new Date(),
+    totalPages: isFinite(totalDocPages) ? totalDocPages : pageOffset + pageFiles.length,
+    status: (!hasMore && isStageGatedRun) ? "phase1_non_ocr" : "hitl_required",
   });
 
-  console.log(`[Pipeline] Job ${jobId}: ${processedPages} pages queued for HITL (avg confidence: ${avgConfidence})`);
-
-  // ── Resolve section boundaries (final block only) ────────────────────────
-  // Once all pages are done, close content_summary intervals and assign parentIds.
-  if (!hasMore) {
+  // ── Resolve section boundaries (final block only, when content_break_detect ran) ──
+  if (!hasMore && activeStageSet.has("content_break_detect")) {
     await resolveContentSummaryBoundaries(documentId, totalDocPages).catch(err =>
       console.warn(`[Pipeline] Job ${jobId}: resolveContentSummaryBoundaries failed: ${err.message}`)
     );
-    // Assemble cross-page content flow from per-page OCR content_blocks.
-    // Runs after boundaries are resolved so section context is available.
     await assembleDocumentContent(documentId, jobId).catch(err =>
       console.warn(`[Pipeline] Job ${jobId}: content_assembly failed: ${err.message}`)
     );
-    // Generate short/long summaries for every chapter, section, and subsection.
-    // Runs after boundaries are resolved so endPageNumber is available for range queries.
     await generateSectionSummaries(documentId, jobId).catch(err =>
       console.warn(`[Pipeline] Job ${jobId}: section summary generation failed: ${err.message}`)
     );
   }
 
-  // ── Auto-chain next block ─────────────────────────────────────────────────
-  // Re-fetch to check whether a cancel or pause arrived while the last page ran.
+  // ── Auto-chain next block or hold at stage gate ───────────────────────────
   const currentJob = await getIngestionJobById(jobId);
   const wasCancelled = currentJob?.status === "failed" && currentJob?.errorMessage === "Cancelled by user";
   const wasPaused = pauseRequestedJobIds.has(jobId);
   if (wasPaused) {
     pauseRequestedJobIds.delete(jobId);
-    await updateIngestionJobStatus(jobId, { status: "paused" }).catch(() => {});
+    await updateIngestionJobStatus(jobId, {
+      status: "paused",
+      processedPages,
+      avgConfidence,
+    }).catch(() => {});
     console.log(`[Pipeline] Job ${jobId} paused at block boundary (next block would start at page ${nextOffset + 1})`);
+    return null;
   }
 
-  if (hasMore && !wasCancelled && !wasPaused) {
-    console.log(`[Pipeline] Job ${jobId}: chaining next block starting at page ${nextOffset + 1}`);
+  if (hasMore && !wasCancelled) {
+    await updateIngestionJobStatus(jobId, {
+      status: "review",
+      processedPages,
+      avgConfidence,
+      completedAt: new Date(),
+    });
+    console.log(`[Pipeline] Job ${jobId}: chaining next block starting at page ${nextOffset + 1} (stages: ${activeStages.join(", ")})`);
     const nextJobId = await createIngestionJob({
       sourceFile: job.sourceFile,
       storageProvider: (job as any).storageProvider ?? "local",
@@ -2128,18 +2619,47 @@ async function _runJob(jobId: number): Promise<number | null> {
       documentId,
       pageOffset: nextOffset,
       blockSize,
+      targetStages: jobTargetStages ?? null,
+      stopAfterStage: jobStopAfterStage ?? null,
       status: "queued",
     } as any);
-    // Return the next job ID — runDocumentChain will start it immediately in the
-    // same slot, bypassing the queue (same document, same concurrency slot).
     return nextJobId;
   }
+
+  if (!hasMore && !wasCancelled && isStageGatedRun) {
+    await updateIngestionJobStatus(jobId, {
+      status: "stage_held",
+      heldAtStage: lastExecutedStage,
+      currentStage: lastExecutedStage,
+      processedPages,
+      avgConfidence,
+      completedAt: new Date(),
+    } as any);
+    console.log(
+      `[Pipeline] Job ${jobId}: held after stage "${lastExecutedStage}" across all ${totalDocPages} page(s). ` +
+      `Swap local model if needed and resume to run "${getNextPrimaryStage(lastExecutedStage) ?? "done"}".`,
+    );
+    return null;
+  }
+
+  await updateIngestionJobStatus(jobId, {
+    status: "review",
+    processedPages,
+    avgConfidence,
+    completedAt: new Date(),
+  });
+  console.log(`[Pipeline] Job ${jobId}: ${processedPages} pages complete (avg confidence: ${avgConfidence})`);
   return null;
 }
 
 // ── Page retry (called from HITL UI) ─────────────────────────────────────────
 
-export type RetryStage = "layout_analysis" | "bbox_detection" | "ocr_extraction";
+export type RetryStage =
+  | "layout_analysis"
+  | "bbox_detection"
+  | "ocr_extraction"
+  | "tabular_extraction"
+  | "content_break_detect";
 
 export type RetryPageMetadata = {
   reviewerUserId?: number;
@@ -2225,9 +2745,13 @@ export async function retryPageStages(
   // correct choice for any future visual-content stages in retry).
   const ocrImgPath = (page.wasPreprocessed && page.preprocessedPngUrl) ? page.preprocessedPngUrl : page.rawPngUrl!;
   const imgPart = await imageContent(ocrImgPath);
+  const rawImgPart = ocrImgPath === page.rawPngUrl! ? imgPart : await imageContent(page.rawPngUrl!);
   const stagesFailed: string[] = [];
   const stageErrors: Record<string, string> = {};
   let layoutType = page.layoutType ?? undefined;
+  let layoutData: Record<string, unknown> =
+    ((page as any).layoutMetadata as Record<string, unknown> | null)
+    ?? (layoutType ? { layout_type: layoutType, columns: 1 } : {});
   let ocrConfidence = 0;
   let retryOcrResultId: number | null = currentOcrBefore?.id ?? null;
   const modelTrace: Record<string, string> = {};
@@ -2295,16 +2819,16 @@ export async function retryPageStages(
   await PAGE_LLM_SEMAPHORE.acquirePriority();
   console.log(`[Pipeline] Page ${pageId} retry: acquired LLM slot (stages: ${stages.join(", ")})`);
   try {
-    // layout_analysis
+    // layout_analysis (serial Step 1 — uses raw full-colour image)
     if (stages.includes("layout_analysis")) {
       try {
-        const content: UserContentPart[] = [imgPart, { type: "text", text: "Classify the layout type and structure of this page. Reply with ONLY a JSON object — start with { and end with }." }];
+        const content: UserContentPart[] = [rawImgPart, { type: "text", text: "Classify the layout type and structure of this page. Reply with ONLY a JSON object — start with { and end with }." }];
         const r = await invokeStage("layout_analysis", content, surroundingContext, PROMPT_LAYOUT_ANALYSIS,
           { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_LAYOUT, validateResult: assertLayoutInvokeResult }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
         modelTrace.layout_analysis = r.model;
-        const data = validateLayoutData(parseJsonResponse(r.content));
-        layoutType = (data.layout_type as string) || undefined;
-        await updateDocumentPage(pageId, { layoutType });
+        layoutData = validateLayoutData(parseJsonResponse(r.content));
+        layoutType = (layoutData.layout_type as string) || undefined;
+        await updateDocumentPage(pageId, { layoutType, layoutMetadata: layoutData } as any);
       } catch (err: any) {
         const msg = stageErrorMessage(err);
         stagesFailed.push("layout_analysis");
@@ -2313,14 +2837,16 @@ export async function retryPageStages(
       }
     }
 
-    // bbox_detection — use existing regions if not re-running
+    // bbox_detection — serial Step 2 after layout_analysis; uses raw full-colour image + layoutMetadata
     let regions: any[] = stages.includes("bbox_detection")
       ? []
       : (Array.isArray(page.contentRegions) ? (page.contentRegions as any[]) : []);
     if (stages.includes("bbox_detection")) {
       try {
-        const content: UserContentPart[] = [imgPart, { type: "text", text: "Identify all distinct content regions on this page. Reply with ONLY a JSON object — start with { and end with }." }];
-        const r = await invokeStage("bbox_detection", content, surroundingContext, PROMPT_BBOX_DETECTION,
+        const bboxLayoutCtx = buildLayoutContextForBbox(layoutData, 1);
+        const bboxFullCtx = [surroundingContext, bboxLayoutCtx].filter(Boolean).join("\n\n") || undefined;
+        const content: UserContentPart[] = [rawImgPart, { type: "text", text: "Identify all distinct content regions on this page. Reply with ONLY a JSON object — start with { and end with }." }];
+        const r = await invokeStage("bbox_detection", content, bboxFullCtx, PROMPT_BBOX_DETECTION,
           { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_BBOX, validateResult: assertBboxInvokeResult }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
         modelTrace.bbox_detection = r.model;
         const data = parseJsonResponse(r.content);
@@ -2343,14 +2869,18 @@ export async function retryPageStages(
         let regionCtx: string | undefined;
         if (regions.length > 0) {
           const extractRegions = regions.filter((r: any) =>
-            TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type)
+            TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type) || ENVELOPE_CONTENT_TYPES.has(r.type)
           );
           const skipRegions = regions.filter((r: any) =>
-            VISUAL_CONTENT_TYPES.has(r.type) || DECORATIVE_CONTENT_TYPES.has(r.type) || !r.type || r.type === "unknown"
+            VISUAL_CONTENT_TYPES.has(r.type) || r.type === "advertisement" || !r.type || r.type === "unknown"
           );
           const fmtRegion = (r: any, idx: number) => {
             const seq = typeof r.sequence === "number" ? r.sequence : idx + 1;
-            const blockHint = TABULAR_CONTENT_TYPES.has(r.type) ? " → stat_line/paragraph blocks" : " → heading/paragraph/stat_line/rule_term blocks";
+            const blockHint = ENVELOPE_CONTENT_TYPES.has(r.type)
+              ? ` → ${r.type} block (extract running chapter/section header, footer continuation notices, and printed page number)`
+              : TABULAR_CONTENT_TYPES.has(r.type)
+                ? " → stat_line/paragraph blocks"
+                : " → heading/paragraph/stat_line/rule_term blocks";
             return `  [#${seq} ${r.type}${blockHint}] x:${r.bbox?.x ?? 0} y:${r.bbox?.y ?? 0} w:${r.bbox?.w ?? 0} h:${r.bbox?.h ?? 0}`;
           };
           const lines: string[] = ["CONTENT REGIONS (HITL-reviewed) — extract in reading-order sequence:"];
@@ -2434,6 +2964,139 @@ export async function retryPageStages(
         stagesFailed.push("ocr_extraction");
         stageErrors.ocr_extraction = msg;
         console.warn(`[Pipeline] Page ${pageId} retry ocr_extraction: ${msg}`);
+      }
+    }
+
+    // tabular_extraction
+    if (stages.includes("tabular_extraction")) {
+      try {
+        const tableRegions = regions.filter((r: any) => r.type === "table" || r.type === "stat_block");
+        const pageNativeText = typeof (page as any).nativeText === "string" && (page as any).nativeText.trim()
+          ? (page as any).nativeText.trim()
+          : null;
+        const nativeCtx = pageNativeText
+          ? `--- Native PDF text (ground-truth reference) ---\n${pageNativeText.slice(0, 6000)}\n--- End native PDF text ---`
+          : undefined;
+        const allExtractedTables: any[] = [];
+        let regionsUpdatedWithTables = false;
+
+        if (tableRegions.length > 0) {
+          for (const region of tableRegions) {
+            const seq: number | undefined = typeof region.sequence === "number" ? region.sequence : undefined;
+            const cropPart = await cropRegionImage(ocrImgPath, region.bbox);
+            const regionDesc = `Region: [${region.type}${seq !== undefined ? ` #${seq}` : ""}] x:${region.bbox.x} y:${region.bbox.y} w:${region.bbox.w} h:${region.bbox.h}`;
+            const regionCtx = [regionDesc, nativeCtx].filter(Boolean).join("\n\n");
+            const tabResult = await invokeStage(
+              "tabular_extraction",
+              [cropPart, { type: "text", text: "Extract this table or stat block with complete accuracy. Reply with ONLY a JSON object — start with { and end with }." }],
+              regionCtx,
+              PROMPT_TABULAR_EXTRACTION,
+              { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_TABULAR },
+              { pageId, jobId: doc?.ingestionJobId ?? undefined },
+            );
+            modelTrace.tabular_extraction = tabResult.model;
+            const tabData = parseJsonResponse(tabResult.content);
+            if (seq !== undefined && !tabData.region_sequence) (tabData as any).region_sequence = seq;
+            region.extractedTable = tabData;
+            regionsUpdatedWithTables = true;
+            allExtractedTables.push(...normaliseTabularData(tabData));
+          }
+        } else {
+          const tabResult = await invokeStage(
+            "tabular_extraction",
+            [imgPart, { type: "text", text: "Extract ALL tables and stat blocks from this page with complete accuracy. Reply with ONLY a JSON object — start with { and end with }." }],
+            nativeCtx,
+            PROMPT_TABULAR_EXTRACTION,
+            { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_TABULAR },
+            { pageId, jobId: doc?.ingestionJobId ?? undefined },
+          );
+          modelTrace.tabular_extraction = tabResult.model;
+          allExtractedTables.push(...normaliseTabularData(parseJsonResponse(tabResult.content)));
+        }
+
+        if (allExtractedTables.length > 0) {
+          const existing = await getOcrResultByPageId(pageId);
+          if (existing?.structuredData) {
+            const mergedData = mergeTabularExtraction(existing.structuredData, allExtractedTables);
+            await updateOcrResult(existing.id, {
+              structuredData: mergedData,
+              rawText: buildRawText(mergedData),
+              markdownText: buildMarkdownText(mergedData),
+              normalisedText: normaliseText(buildCleanText(mergedData)),
+            } as any);
+          }
+        }
+        if (regionsUpdatedWithTables) {
+          await updateDocumentPage(pageId, { contentRegions: regions } as any);
+        }
+      } catch (err: any) {
+        const msg = stageErrorMessage(err);
+        stagesFailed.push("tabular_extraction");
+        stageErrors.tabular_extraction = msg;
+        console.warn(`[Pipeline] Page ${pageId} retry tabular_extraction: ${msg}`);
+      }
+    }
+
+    // content_break_detect
+    if (stages.includes("content_break_detect")) {
+      try {
+        const latestOcr = await getOcrResultByPageId(pageId);
+        const effectiveText = latestOcr?.rawText ?? page.nativeText ?? "";
+        if (effectiveText.trim()) {
+          const { text: cbText, jumpHints } = buildContentBreakInput({
+            pageNum: page.pageNumber,
+            printedPageLabel: page.printedPageLabel ?? null,
+            documentTitle: doc?.title ?? doc?.filename ?? null,
+            documentType: doc?.documentType ?? null,
+            prevRawText: prevOcr?.rawText ?? null,
+            currentRawText: effectiveText,
+            structuredData: (latestOcr?.structuredData as Record<string, unknown> | null) ?? null,
+            regions,
+            nativeText: page.nativeText ?? null,
+            runningContext: { chapter: null, section: null, subsection: null },
+          });
+          const cbResult = await invokeStage(
+            "content_break_detect",
+            [{ type: "text", text: cbText }],
+            undefined,
+            PROMPT_CONTENT_BREAK_DETECT,
+            { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_CONTENT_BREAK },
+            { pageId, jobId: doc?.ingestionJobId ?? undefined },
+          );
+          modelTrace.content_break_detect = cbResult.model;
+          const cbData = parseJsonResponse(cbResult.content);
+          const contObj = (cbData.continuity ?? {}) as any;
+          const breaks: any[] = Array.isArray(cbData.structural_breaks) ? cbData.structural_breaks : [];
+          const capturedBreaks = breaks.map((b: any) => ({
+            breakType: b.break_type,
+            headingText: b.heading_text ?? "",
+            position: b.position ?? b.position_in_reading_order ?? 1,
+            author: b.author ?? null,
+            isContinuationLanding: Boolean(b.is_continuation_landing || /\b(?:continued|cont(?:'d|\.)?)\b/i.test(b.heading_text ?? "")),
+            continuedFromPrintedPage: b.continued_from_printed_page ?? jumpHints.continuedFromPrintedPage ?? null,
+          }));
+          const continuesToPrinted = contObj.continues_to_printed_page ?? jumpHints.continuesToPrintedPage ?? null;
+          const continuedFromPrinted = contObj.continued_from_printed_page ?? jumpHints.continuedFromPrintedPage ?? null;
+          const markerText = contObj.continuation_marker_text ?? jumpHints.continuationMarkerText ?? null;
+          const capturedCont = {
+            continuesFromPreviousPage:        !!contObj.continues_from_previous_page,
+            continuesToNextPage:              !!contObj.continues_to_next_page && !continuesToPrinted,
+            continuesToPrintedPage:           continuesToPrinted ? String(continuesToPrinted) : null,
+            continuedFromPrintedPage:         continuedFromPrinted ? String(continuedFromPrinted) : null,
+            continuationMarkerText:           markerText ? String(markerText) : null,
+            midSentenceBreakAtEnd:            !!contObj.mid_sentence_break_at_end || Boolean(continuesToPrinted),
+            sectionContinuesFromPreviousPage: !!contObj.section_continues_from_previous_page,
+          };
+          await updateDocumentPage(pageId, {
+            structuralBreaks: capturedBreaks,
+            continuityFlags: capturedCont,
+          } as any);
+        }
+      } catch (err: any) {
+        const msg = stageErrorMessage(err);
+        stagesFailed.push("content_break_detect");
+        stageErrors.content_break_detect = msg;
+        console.warn(`[Pipeline] Page ${pageId} retry content_break_detect: ${msg}`);
       }
     }
   } finally {
@@ -2928,26 +3591,87 @@ async function loadSharp(): Promise<((input: string) => any) | null> {
   return _sharpFn;
 }
 
+function padBbox(
+  bbox: { x: number; y: number; w: number; h: number },
+  padPct = 1.5,
+): { x: number; y: number; w: number; h: number } {
+  const x = Math.max(0, (bbox.x ?? 0) - padPct);
+  const y = Math.max(0, (bbox.y ?? 0) - padPct);
+  const right = Math.min(100, (bbox.x ?? 0) + (bbox.w ?? 0) + padPct);
+  const bottom = Math.min(100, (bbox.y ?? 0) + (bbox.h ?? 0) + padPct);
+  return {
+    x: Math.round(x * 100) / 100,
+    y: Math.round(y * 100) / 100,
+    w: Math.max(0.5, Math.round((right - x) * 100) / 100),
+    h: Math.max(0.5, Math.round((bottom - y) * 100) / 100),
+  };
+}
+
 /**
- * Crop a single bbox region from a page image and return it as a base64 data-URL image part.
+ * Crop a single bbox region from a page image (with a 1.5% safety margin) and return it as a base64 data-URL image part.
  * bbox coordinates are percentages (0–100) of page dimensions.
  * Clamps the extract rectangle to the image bounds so an oversized bbox never throws.
  */
 async function cropRegionImage(
   imagePath: string,
   bbox: { x: number; y: number; w: number; h: number },
+  padPct = 1.5,
 ): Promise<{ type: "image_url"; image_url: { url: string } }> {
   const sharp = await loadSharp();
   if (!sharp) throw new Error("[Pipeline] Sharp not available — cannot crop region image. Run: pnpm add sharp");
+  const padded = padBbox(bbox, padPct);
   const meta = await sharp(imagePath).metadata();
   const W = meta.width ?? 1000;
   const H = meta.height ?? 1000;
-  const left   = Math.max(0, Math.round(bbox.x / 100 * W));
-  const top    = Math.max(0, Math.round(bbox.y / 100 * H));
-  const width  = Math.max(1, Math.min(Math.round(bbox.w / 100 * W), W - left));
-  const height = Math.max(1, Math.min(Math.round(bbox.h / 100 * H), H - top));
+  const left   = Math.max(0, Math.round(padded.x / 100 * W));
+  const top    = Math.max(0, Math.round(padded.y / 100 * H));
+  const width  = Math.max(1, Math.min(Math.round(padded.w / 100 * W), W - left));
+  const height = Math.max(1, Math.min(Math.round(padded.h / 100 * H), H - top));
   const buffer = await sharp(imagePath).extract({ left, top, width, height }).png().toBuffer();
   return { type: "image_url", image_url: { url: `data:image/png;base64,${buffer.toString("base64")}` } };
+}
+
+/**
+ * Deterministic child_image_extraction: crops visual regions (illustration, map, graphic, diagram)
+ * from the original full-colour page image and stores the cropped asset path in region.childImageUrl.
+ */
+async function extractVisualRegionAssets(
+  rawPagePath: string,
+  pagesDir: string,
+  pageNum: number,
+  regions: any[],
+): Promise<void> {
+  const visualRegions = regions.filter((r: any) => VISUAL_CONTENT_TYPES.has(r.type) && r.bbox);
+  if (visualRegions.length === 0) return;
+  const sharp = await loadSharp();
+  if (!sharp) return;
+
+  try {
+    const cropsDir = join(pagesDir, "crops");
+    await mkdir(cropsDir, { recursive: true });
+    const meta = await sharp(rawPagePath).metadata();
+    const W = meta.width ?? 1000;
+    const H = meta.height ?? 1000;
+
+    for (let idx = 0; idx < visualRegions.length; idx++) {
+      const reg = visualRegions[idx];
+      try {
+        const seq = typeof reg.sequence === "number" ? reg.sequence : idx + 1;
+        const padded = padBbox(reg.bbox, 1.0);
+        const left   = Math.max(0, Math.round(padded.x / 100 * W));
+        const top    = Math.max(0, Math.round(padded.y / 100 * H));
+        const width  = Math.max(1, Math.min(Math.round(padded.w / 100 * W), W - left));
+        const height = Math.max(1, Math.min(Math.round(padded.h / 100 * H), H - top));
+        const outPath = join(cropsDir, `page-${pageNum}-seq-${seq}-${reg.type}.png`);
+        await sharp(rawPagePath).extract({ left, top, width, height }).png().toFile(outPath);
+        reg.childImageUrl = outPath;
+      } catch {
+        // Non-fatal per-region crop failure
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 // ── Unsloth / VLM dataset export ──────────────────────────────────────────────
@@ -3036,6 +3760,231 @@ export async function exportDocumentAsUnsloth(documentId: number): Promise<strin
       },
     };
     lines.push(JSON.stringify(record));
+  }
+
+  return lines.join("\n");
+}
+
+/**
+ * Export stage-specific curated JSONL datasets (ChatML / Unsloth format) for fine-tuning
+ * small specialist models on each primary pipeline stage:
+ *   - layout_analysis (VLM: raw full-colour page image → layoutMetadata JSON)
+ *   - bbox_detection (VLM: raw full-colour page image + serial layout context → regions JSON)
+ *   - ocr_extraction (VLM: preprocessed page image + layout/bbox context → structuredData JSON)
+ *   - tabular_extraction (VLM: cropped table/stat_block region image → table JSON)
+ *   - content_break_detect (Text LLM: structured block skeleton + prev page tail → structural_breaks & jump continuity JSON)
+ */
+export async function exportStageDatasetAsJsonl(params: {
+  documentId: number;
+  stage: PrimaryPipelineStage;
+  approvedOnly?: boolean;
+}): Promise<string> {
+  const { documentId, stage, approvedOnly = false } = params;
+  const doc = await getDocumentById(documentId);
+  const allPages = (await getPagesByDocumentId(documentId))
+    .filter(p => (p.partIndex ?? 0) === 0)
+    .sort((a, b) => a.pageNumber - b.pageNumber);
+  if (allPages.length === 0) return "";
+
+  const ocrs = await getOcrResultsByPageIds(allPages.map(p => p.id)).catch(() => []);
+  const ocrMap = new Map(ocrs.map(r => [r.pageId, r]));
+
+  const lines: string[] = [];
+  let prevRawText: string | null = null;
+
+  for (const page of allPages) {
+    const ocr = ocrMap.get(page.id);
+    const isApproved = Boolean(page.annotatedForTraining || ocr?.ocrApprovedAt || ocr?.correctedAt);
+    const currentRawText = ocr?.correctedText ?? ocr?.rawText ?? page.nativeText ?? null;
+
+    if (approvedOnly && !isApproved) {
+      if (currentRawText) prevRawText = currentRawText;
+      continue;
+    }
+
+    const corrected = (ocr?.correctedStructuredData as Record<string, unknown> | null) ?? {};
+    const layoutMeta = ((page as any).layoutMetadata as Record<string, unknown> | null) ?? {
+      layout_type: page.layoutType ?? "body_text",
+      columns: (ocr?.layoutMetadata as any)?.columns ?? 1,
+      has_table: Array.isArray(page.contentRegions) && page.contentRegions.some((r: any) => r.type === "table"),
+      has_stat_block: Array.isArray(page.contentRegions) && page.contentRegions.some((r: any) => r.type === "stat_block"),
+      has_sidebar: Array.isArray(page.contentRegions) && page.contentRegions.some((r: any) => r.type === "sidebar" || r.type === "callout"),
+      has_advertisement: Array.isArray(page.contentRegions) && page.contentRegions.some((r: any) => r.type === "advertisement"),
+      has_image_or_art: Array.isArray(page.contentRegions) && page.contentRegions.some((r: any) => VISUAL_CONTENT_TYPES.has(r.type)),
+      has_list: Array.isArray(page.contentRegions) && page.contentRegions.some((r: any) => r.type === "list"),
+      confidence: 95,
+    };
+    const regions = Array.isArray(page.contentRegions) ? (page.contentRegions as any[]) : [];
+    const structured = (corrected.json_correction as Record<string, unknown> | undefined)
+      ?? (corrected.structure_correction as Record<string, unknown> | undefined)
+      ?? (ocr?.structuredData as Record<string, unknown> | null)
+      ?? null;
+
+    if (stage === "layout_analysis") {
+      if (!page.rawPngUrl || !page.layoutType) continue;
+      try {
+        const imgBytes = await readFile(page.rawPngUrl);
+        const imageEntry = { type: "image", image: `data:image/png;base64,${imgBytes.toString("base64")}` };
+        lines.push(JSON.stringify({
+          messages: [
+            { role: "system", content: PROMPT_LAYOUT_ANALYSIS },
+            {
+              role: "user",
+              content: [
+                imageEntry,
+                { type: "text", text: "Classify the layout type and structure of this page. Reply with ONLY a JSON object — start with { and end with }." },
+              ],
+            },
+            { role: "assistant", content: JSON.stringify(layoutMeta) },
+          ],
+          metadata: { documentId, pageId: page.id, pageNumber: page.pageNumber, stage, split: page.datasetSplit ?? "train" },
+        }));
+      } catch {
+        // Skip missing image file
+      }
+    } else if (stage === "bbox_detection") {
+      if (!page.rawPngUrl || regions.length === 0) continue;
+      try {
+        const imgBytes = await readFile(page.rawPngUrl);
+        const imageEntry = { type: "image", image: `data:image/png;base64,${imgBytes.toString("base64")}` };
+        const bboxCtx = buildLayoutContextForBbox(layoutMeta, Number(layoutMeta.columns ?? 1));
+        const userText = [
+          bboxCtx,
+          "Identify all distinct content regions on this page. Reply with ONLY a JSON object — start with { and end with }.",
+        ].filter(Boolean).join("\n\n");
+        const cleanRegions = regions.map((r: any, idx: number) => ({
+          sequence: r.sequence ?? idx + 1,
+          type: r.type ?? r.regionType ?? "paragraph",
+          label: r.label ?? "",
+          bbox: r.bbox,
+          confidence: r.confidence ?? 95,
+        }));
+        lines.push(JSON.stringify({
+          messages: [
+            { role: "system", content: PROMPT_BBOX_DETECTION },
+            {
+              role: "user",
+              content: [
+                imageEntry,
+                { type: "text", text: userText },
+              ],
+            },
+            { role: "assistant", content: JSON.stringify({ regions: cleanRegions }) },
+          ],
+          metadata: { documentId, pageId: page.id, pageNumber: page.pageNumber, stage, split: page.datasetSplit ?? "train" },
+        }));
+      } catch {
+        // Skip missing image file
+      }
+    } else if (stage === "ocr_extraction") {
+      const imgPath = (page.wasPreprocessed && page.preprocessedPngUrl) ? page.preprocessedPngUrl : page.rawPngUrl;
+      if (!imgPath || !structured) continue;
+      try {
+        const imgBytes = await readFile(imgPath);
+        const imageEntry = { type: "image", image: `data:image/png;base64,${imgBytes.toString("base64")}` };
+        lines.push(JSON.stringify({
+          messages: [
+            { role: "system", content: PROMPT_OCR_EXTRACTION },
+            {
+              role: "user",
+              content: [
+                imageEntry,
+                { type: "text", text: "Extract all readable text from this page in reading order. Reply with ONLY a JSON object — start with { and end with }." },
+              ],
+            },
+            { role: "assistant", content: JSON.stringify(structured) },
+          ],
+          metadata: { documentId, pageId: page.id, pageNumber: page.pageNumber, stage, split: page.datasetSplit ?? "train" },
+        }));
+      } catch {
+        // Skip missing image file
+      }
+    } else if (stage === "tabular_extraction") {
+      const imgPath = (page.wasPreprocessed && page.preprocessedPngUrl) ? page.preprocessedPngUrl : page.rawPngUrl;
+      if (!imgPath) continue;
+      const tableRegions = regions.filter((r: any) => (r.type === "table" || r.type === "stat_block") && r.bbox);
+      const tableBlocks = Array.isArray((structured as any)?.content_blocks)
+        ? ((structured as any).content_blocks as any[]).filter((b: any) => (b.block_type ?? b.type) === "table" || (b.block_type ?? b.type) === "stat_block")
+        : [];
+      for (let tIdx = 0; tIdx < tableRegions.length; tIdx++) {
+        const reg = tableRegions[tIdx];
+        const targetTable = reg.extractedTable ?? tableBlocks[tIdx] ?? null;
+        if (!targetTable) continue;
+        try {
+          const cropPart = await cropRegionImage(imgPath, reg.bbox);
+          lines.push(JSON.stringify({
+            messages: [
+              { role: "system", content: PROMPT_TABULAR_EXTRACTION },
+              {
+                role: "user",
+                content: [
+                  { type: "image", image: cropPart.image_url.url },
+                  { type: "text", text: "Extract this table or stat block with complete accuracy. Reply with ONLY a JSON object — start with { and end with }." },
+                ],
+              },
+              { role: "assistant", content: JSON.stringify(targetTable) },
+            ],
+            metadata: {
+              documentId,
+              pageId: page.id,
+              pageNumber: page.pageNumber,
+              regionSequence: reg.sequence ?? tIdx + 1,
+              stage,
+              split: page.datasetSplit ?? "train",
+            },
+          }));
+        } catch {
+          // Skip invalid crop
+        }
+      }
+    } else if (stage === "content_break_detect") {
+      if (!currentRawText) continue;
+      const { text: cbInputText } = buildContentBreakInput({
+        pageNum: page.pageNumber,
+        printedPageLabel: page.printedPageLabel ?? null,
+        documentTitle: doc?.title ?? doc?.filename ?? null,
+        documentType: doc?.documentType ?? null,
+        prevRawText,
+        currentRawText,
+        structuredData: structured,
+        regions,
+        nativeText: page.nativeText ?? null,
+        runningContext: { chapter: null, section: null, subsection: null },
+      });
+      const breaks = Array.isArray(page.structuralBreaks) ? page.structuralBreaks : [];
+      const cf = (page.continuityFlags ?? {}) as any;
+      const targetJson = {
+        page_number: page.pageNumber,
+        printed_page_label: page.printedPageLabel ?? null,
+        structural_breaks: breaks.map((b: any) => ({
+          break_type: b.breakType,
+          heading_text: b.headingText,
+          author: b.author ?? null,
+          position: b.position ?? 1,
+          is_continuation_landing: Boolean(b.isContinuationLanding),
+          continued_from_printed_page: b.continuedFromPrintedPage ?? null,
+        })),
+        continuity: {
+          continues_from_previous_page: Boolean(cf.continuesFromPreviousPage),
+          continues_to_next_page: Boolean(cf.continuesToNextPage),
+          continues_to_printed_page: cf.continuesToPrintedPage ?? null,
+          continued_from_printed_page: cf.continuedFromPrintedPage ?? null,
+          continuation_marker_text: cf.continuationMarkerText ?? null,
+          mid_sentence_break_at_end: Boolean(cf.midSentenceBreakAtEnd),
+          section_continues_from_previous_page: Boolean(cf.sectionContinuesFromPreviousPage),
+        },
+        confidence: 95,
+      };
+      lines.push(JSON.stringify({
+        messages: [
+          { role: "system", content: PROMPT_CONTENT_BREAK_DETECT },
+          { role: "user", content: cbInputText },
+          { role: "assistant", content: JSON.stringify(targetJson) },
+        ],
+        metadata: { documentId, pageId: page.id, pageNumber: page.pageNumber, stage, split: page.datasetSplit ?? "train" },
+      }));
+      prevRawText = currentRawText;
+    }
   }
 
   return lines.join("\n");

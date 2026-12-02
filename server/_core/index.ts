@@ -14,7 +14,7 @@ import { serveStatic } from "./static";
 import { uploadRouter } from "../uploadRoutes";
 import { uploadIngestRouter } from "../uploadIngestRoute";
 import { sdk } from "./sdk";
-import { recoverQueuedJobs } from "../pipeline/runner";
+import { recoverQueuedJobs, exportStageDatasetAsJsonl, PRIMARY_PIPELINE_STAGES, type PrimaryPipelineStage } from "../pipeline/runner";
 import { exportDocumentBundle, getPagesByDocumentId, getOcrResultsByPageIds } from "../db";
 import { readFile } from "fs/promises";
 
@@ -39,6 +39,7 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
   const server = createServer(app);
 
   // ── Security Hardening ────────────────────────────────────────────────────
@@ -63,16 +64,16 @@ async function startServer() {
     allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
   }));
 
-  // Rate limiting: general API limiter (100 requests per 15 minutes per IP).
+  // Rate limiting: general API limiter (600 requests per 15 minutes per IP to support active HITL review & polling).
   const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 100,
+    max: 600,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: "Too many requests — please try again later." },
-    skip: (req) => {
-      // Skip rate limiting for static assets and health checks
-      return req.path.startsWith("/assets/") || req.path === "/api/trpc/health.ping";
+    skip: (req: any) => {
+      // Skip rate limiting for static assets, page images, and health checks
+      return req.path.startsWith("/assets/") || req.path.startsWith("/api/pipeline/pages/") || req.path === "/api/trpc/health.ping";
     },
   });
 
@@ -203,7 +204,28 @@ async function startServer() {
       res.status(400).json({ error: "Invalid documentId." });
       return;
     }
+    const requestedStage = typeof req.query.stage === "string" ? req.query.stage.trim() : "";
+    const approvedOnly = req.query.approvedOnly === "true" || req.query.approvedOnly === "1";
     try {
+      if (requestedStage && (PRIMARY_PIPELINE_STAGES as readonly string[]).includes(requestedStage)) {
+        const jsonl = await exportStageDatasetAsJsonl({
+          documentId,
+          stage: requestedStage as PrimaryPipelineStage,
+          approvedOnly,
+        });
+        if (!jsonl.trim()) {
+          res.status(204).end();
+          return;
+        }
+        res.setHeader("Content-Type", "application/jsonl");
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="document-${documentId}-${requestedStage}-tuning.jsonl"`,
+        );
+        res.send(jsonl + "\n");
+        return;
+      }
+
       const pages = await getPagesByDocumentId(documentId);
       if (pages.length === 0) { res.status(404).json({ error: "No pages found." }); return; }
 

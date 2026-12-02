@@ -278,13 +278,24 @@ export async function assembleDocumentContent(documentId: number, jobId: number)
   const ocrs = await getOcrResultsByPageIds(pageIds);
   const ocrMap = new Map(ocrs.map(r => [r.pageId, r]));
 
-  // 3. Pre-build (page, blocks[]) pairs
+  // 3. Pre-build (page, blocks[], envelope) tuples
   const pagesWithBlocks = pages.map(page => {
     const structured = ocrMap.get(page.id)?.structuredData as Record<string, unknown> | null | undefined;
     const blocks: Array<Record<string, unknown>> = Array.isArray(structured?.content_blocks)
       ? (structured!.content_blocks as Array<Record<string, unknown>>)
       : [];
-    return { page, blocks };
+    const layoutMeta = ((page as any).layoutMetadata as Record<string, unknown> | null) ?? {};
+    const headerBlocks = blocks
+      .filter(b => ["header", "running_header"].includes(normaliseBlockType((b.block_type as string) ?? (b.type as string))))
+      .map(b => extractBlockText(b).trim())
+      .filter(Boolean);
+    const footerBlocks = blocks
+      .filter(b => ["footer", "running_footer"].includes(normaliseBlockType((b.block_type as string) ?? (b.type as string))))
+      .map(b => extractBlockText(b).trim())
+      .filter(Boolean);
+    const runningHeader = headerBlocks.join(" | ") || (typeof layoutMeta.running_header === "string" ? layoutMeta.running_header : null);
+    const runningFooter = footerBlocks.join(" | ") || (typeof layoutMeta.running_footer === "string" ? layoutMeta.running_footer : null);
+    return { page, blocks, runningHeader, runningFooter };
   });
 
   // 4. Running-header detection (scans first block on every page)
@@ -299,17 +310,44 @@ export async function assembleDocumentContent(documentId: number, jobId: number)
   const assembled: InsertDocumentContentBlock[] = [];
   let sequence = 0;
   let openBlock: OpenBlock | null = null;
+  // Blocks parked at a magazine jump ("Continued on page X") awaiting their landing page
+  const pendingJumpByTargetPrinted = new Map<string, OpenBlock>();
+  const pendingJumpByOriginPrinted = new Map<string, OpenBlock>();
 
-  for (const { page, blocks } of pagesWithBlocks) {
+  const normPrinted = (val?: string | null): string | null => {
+    if (!val) return null;
+    const cleaned = String(val).trim().toLowerCase().replace(/^p(?:age|\.)?\s*/i, "");
+    return cleaned && cleaned !== "[unnumbered]" ? cleaned : null;
+  };
+
+  const stripContinuationNotice = (text: string): string =>
+    text
+      .replace(/\s*[\[(]?\b(?:continued|cont(?:'d|\.)?)\s+(?:on|from)\s+(?:page|p\.?)\s*[0-9ivxlcdm]+\b[\])]?\.?\s*/gi, " ")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+
+  for (const { page, blocks, runningHeader, runningFooter } of pagesWithBlocks) {
     const cf = page.continuityFlags as {
       continuesFromPreviousPage?: boolean;
       continuesToNextPage?: boolean;
       midSentenceBreakAtEnd?: boolean;
+      continuesToPrintedPage?: string | null;
+      continuedFromPrintedPage?: string | null;
+      continuationMarkerText?: string | null;
     } | null;
 
     const continuesFrom  = cf?.continuesFromPreviousPage  ?? false;
     const continuesTo    = cf?.continuesToNextPage         ?? false;
     const midSentBreak   = cf?.midSentenceBreakAtEnd       ?? false;
+    const jumpToKey      = normPrinted(cf?.continuesToPrintedPage);
+    const jumpFromKey    = normPrinted(cf?.continuedFromPrintedPage);
+    const pagePrintedKey = normPrinted(page.printedPageLabel) ?? String(page.pageNumber);
+
+    // Check if a magazine jump from an earlier page lands on this page
+    const parkedJumpBlock =
+      (pagePrintedKey ? pendingJumpByTargetPrinted.get(pagePrintedKey) : undefined)
+      ?? (jumpFromKey ? pendingJumpByOriginPrinted.get(jumpFromKey) : undefined)
+      ?? null;
 
     if (blocks.length === 0) {
       // No OCR content on this page — close any pending cross-page block
@@ -338,6 +376,8 @@ export async function assembleDocumentContent(documentId: number, jobId: number)
       continue;
     }
 
+    let consumedParkedJump = false;
+
     for (let idx = 0; idx < blocks.length; idx++) {
       const block    = blocks[idx];
       const blockType = normaliseBlockType((block.block_type as string) ?? (block.type as string));
@@ -354,7 +394,65 @@ export async function assembleDocumentContent(documentId: number, jobId: number)
       const isFirstContent = idx === firstContentIdx;
       const isLastBlock    = idx === blocks.length - 1;
 
-      // ── Should we merge with the open cross-page block? ──────────────────────
+      // If this page has a parked magazine jump waiting to land and the first block
+      // is a continuation banner heading (e.g. "Ecology of the Beholder (Continued from page 18)"),
+      // skip emitting a redundant heading block so the prose merges seamlessly.
+      if (
+        parkedJumpBlock &&
+        !consumedParkedJump &&
+        isFirstContent &&
+        blockType === "heading" &&
+        /\b(?:continued|cont(?:'d|\.)?)\b/i.test(blockText)
+      ) {
+        continue;
+      }
+
+      // ── Should we merge with a parked magazine jump block? ──────────────────
+      const canMergeParkedJump =
+        parkedJumpBlock !== null &&
+        !consumedParkedJump &&
+        canMergeTypes(parkedJumpBlock.blockType, blockType);
+
+      if (canMergeParkedJump && parkedJumpBlock) {
+        consumedParkedJump = true;
+        for (const [k, v] of Array.from(pendingJumpByTargetPrinted.entries())) {
+          if (v === parkedJumpBlock) pendingJumpByTargetPrinted.delete(k);
+        }
+        for (const [k, v] of Array.from(pendingJumpByOriginPrinted.entries())) {
+          if (v === parkedJumpBlock) pendingJumpByOriginPrinted.delete(k);
+        }
+        if (openBlock) {
+          assembled.push(finaliseBlock(openBlock, ++sequence));
+          openBlock = null;
+        }
+        const cleanPrev = stripContinuationNotice(parkedJumpBlock.content);
+        const cleanNext = stripContinuationNotice(blockText);
+        if (cleanNext) {
+          parkedJumpBlock.content = joinCrossPageText(cleanPrev, cleanNext, true);
+        }
+        parkedJumpBlock.endPageId     = page.id;
+        parkedJumpBlock.endPageNumber = page.pageNumber;
+        parkedJumpBlock.isCrossPage   = true;
+        parkedJumpBlock.metadata      = {
+          ...parkedJumpBlock.metadata,
+          isMagazineJump: true,
+          jumpLandedPageNumber: page.pageNumber,
+          jumpLandedPrintedPage: page.printedPageLabel ?? null,
+        };
+        parkedJumpBlock.sourceRegions.push({ pageId: page.id, pageNumber: page.pageNumber, blockIdx: idx });
+
+        if (isLastBlock && jumpToKey) {
+          pendingJumpByTargetPrinted.set(jumpToKey, parkedJumpBlock);
+          pendingJumpByOriginPrinted.set(pagePrintedKey, parkedJumpBlock);
+        } else if (isLastBlock && continuesTo) {
+          openBlock = parkedJumpBlock;
+        } else {
+          assembled.push(finaliseBlock(parkedJumpBlock, ++sequence));
+        }
+        continue;
+      }
+
+      // ── Should we merge with the open adjacent cross-page block? ─────────────
       const shouldMerge =
         openBlock !== null &&
         isFirstContent &&
@@ -371,7 +469,16 @@ export async function assembleDocumentContent(documentId: number, jobId: number)
         openBlock.isCrossPage   = true;
         openBlock.sourceRegions.push({ pageId: page.id, pageNumber: page.pageNumber, blockIdx: idx });
 
-        if (isLastBlock && continuesTo) {
+        if (isLastBlock && jumpToKey) {
+          openBlock.metadata = {
+            ...openBlock.metadata,
+            jumpToPrintedPage: jumpToKey,
+            continuationMarkerText: cf?.continuationMarkerText ?? null,
+          };
+          pendingJumpByTargetPrinted.set(jumpToKey, openBlock);
+          pendingJumpByOriginPrinted.set(pagePrintedKey, openBlock);
+          openBlock = null;
+        } else if (isLastBlock && continuesTo) {
           // Keep open — will be extended on the next page
         } else {
           assembled.push(finaliseBlock(openBlock, ++sequence));
@@ -385,6 +492,12 @@ export async function assembleDocumentContent(documentId: number, jobId: number)
         }
 
         // ── Create a new block ─────────────────────────────────────────────────
+        const blockMeta = {
+          ...extractBlockMetadata(block),
+          ...(runningHeader ? { runningHeader } : {}),
+          ...(runningFooter ? { runningFooter } : {}),
+          ...(page.printedPageLabel && page.printedPageLabel !== "[unnumbered]" ? { printedPageLabel: page.printedPageLabel } : {}),
+        };
         const newBlock: OpenBlock = {
           documentId,
           blockType,
@@ -397,12 +510,20 @@ export async function assembleDocumentContent(documentId: number, jobId: number)
           sourceRegions: [{ pageId: page.id, pageNumber: page.pageNumber, blockIdx: idx }],
           isCrossPage:   false,
           status:        "assembled",
-          metadata:      extractBlockMetadata(block),
+          metadata:      blockMeta,
         };
 
-        // If this is the last block on the page AND the page continues onto the
-        // next page, hold the block open to be extended.
-        if (isLastBlock && continuesTo && MERGEABLE_TYPES.has(blockType)) {
+        // If this is the last block on the page AND it jumps to a non-adjacent magazine page,
+        // park it in pendingJumpByTargetPrinted instead of merging into page+1.
+        if (isLastBlock && jumpToKey && MERGEABLE_TYPES.has(blockType)) {
+          newBlock.metadata = {
+            ...newBlock.metadata,
+            jumpToPrintedPage: jumpToKey,
+            continuationMarkerText: cf?.continuationMarkerText ?? null,
+          };
+          pendingJumpByTargetPrinted.set(jumpToKey, newBlock);
+          pendingJumpByOriginPrinted.set(pagePrintedKey, newBlock);
+        } else if (isLastBlock && continuesTo && MERGEABLE_TYPES.has(blockType)) {
           openBlock = newBlock;
         } else {
           assembled.push(finaliseBlock(newBlock, ++sequence));
@@ -414,6 +535,13 @@ export async function assembleDocumentContent(documentId: number, jobId: number)
   // Close any block still open at the end of the document
   if (openBlock) {
     assembled.push(finaliseBlock(openBlock, ++sequence));
+  }
+  const flushedJumpBlocks = new Set<OpenBlock>();
+  for (const parked of Array.from(pendingJumpByTargetPrinted.values())) {
+    if (!flushedJumpBlocks.has(parked)) {
+      flushedJumpBlocks.add(parked);
+      assembled.push(finaliseBlock(parked, ++sequence));
+    }
   }
 
   // 7. Batch-insert all assembled blocks

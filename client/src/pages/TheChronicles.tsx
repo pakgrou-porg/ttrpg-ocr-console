@@ -1201,16 +1201,27 @@ function PageBrowser({ documentIds }: { documentIds: number[] }) {
   };
 
   const [isExportingJsonl, setIsExportingJsonl] = useState(false);
+  const [exportTuningStage, setExportTuningStage] = useState<string>("all");
+  const [runDocStage, setRunDocStage] = useState<string>("layout_analysis");
+
+  const runDocStageMut = trpc.jobs.runDocumentStage.useMutation({
+    onSuccess: (res) => {
+      toast.success(`Stage "${runDocStage}" queued across document (JOB-${res.jobId}).`);
+    },
+    onError: (err) => toast.error(err.message),
+  });
 
   const handleExportJsonl = async () => {
     if (!documentId) return;
     setIsExportingJsonl(true);
     try {
-      const resp = await fetch(`/api/download/unsloth/${documentId}`);
-      if (resp.status === 204) { toast.error("No exportable data found."); return; }
+      const stageQuery = exportTuningStage !== "all" ? `?stage=${encodeURIComponent(exportTuningStage)}` : "";
+      const resp = await fetch(`/api/download/unsloth/${documentId}${stageQuery}`);
+      if (resp.status === 204) { toast.error("No exportable data found for this stage."); return; }
       if (!resp.ok) { const e = await resp.json().catch(() => ({})) as any; toast.error(e?.error ?? "JSONL export failed."); return; }
-      triggerDownload(await resp.blob(), `document-${documentId}-unsloth.jsonl`);
-      toast.success("Unsloth JSONL exported.");
+      const suffix = exportTuningStage !== "all" ? `${exportTuningStage}-tuning` : "unsloth";
+      triggerDownload(await resp.blob(), `document-${documentId}-${suffix}.jsonl`);
+      toast.success(`Exported ${suffix} JSONL.`);
     } catch (e: any) {
       toast.error(e?.message ?? "JSONL export failed.");
     } finally {
@@ -1316,11 +1327,56 @@ function PageBrowser({ documentIds }: { documentIds: number[] }) {
         )}
 
         {/* Export / Import buttons */}
-        <Button size="sm" variant="outline" className="gap-1.5 text-xs"
-          onClick={handleExportJsonl} disabled={isExportingJsonl || documentId === 0}>
-          {isExportingJsonl ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
-          Export Unsloth JSONL
-        </Button>
+        <div className="flex items-center gap-1">
+          <select
+            value={exportTuningStage}
+            onChange={e => setExportTuningStage(e.target.value)}
+            className="h-8 px-2 rounded-md border border-input bg-background/50 text-xs"
+            title="Choose which stage's curated dataset to export for Unsloth/LoRA fine-tuning"
+          >
+            <option value="all">Full Grounding (Nemotron)</option>
+            <option value="layout_analysis">Stage 1: Layout Analysis</option>
+            <option value="bbox_detection">Stage 2: BBox Detection</option>
+            <option value="ocr_extraction">Stage 3: OCR Extraction</option>
+            <option value="tabular_extraction">Stage 4: Tabular Extraction</option>
+            <option value="content_break_detect">Stage 5: Content Breaks &amp; Jumps</option>
+          </select>
+          <Button size="sm" variant="outline" className="gap-1.5 text-xs"
+            onClick={handleExportJsonl} disabled={isExportingJsonl || documentId === 0}>
+            {isExportingJsonl ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
+            Export Tuning JSONL
+          </Button>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <select
+            value={runDocStage}
+            onChange={e => setRunDocStage(e.target.value)}
+            className="h-8 px-2 rounded-md border border-input bg-background/50 text-xs"
+            title="Select a single stage to run/re-run across all pages of this document"
+          >
+            <option value="layout_analysis">Run: Layout Analysis</option>
+            <option value="bbox_detection">Run: BBox Detection</option>
+            <option value="ocr_extraction">Run: OCR Extraction</option>
+            <option value="tabular_extraction">Run: Tabular Extraction</option>
+            <option value="content_break_detect">Run: Content Breaks &amp; Summaries</option>
+          </select>
+          <Button
+            size="sm"
+            variant="outline"
+            className="gap-1.5 text-xs"
+            disabled={runDocStageMut.isPending || documentId === 0}
+            onClick={() => runDocStageMut.mutate({
+              documentId,
+              targetStages: [runDocStage as any],
+              stopAfterStage: runDocStage as any,
+            })}
+            title="Queue a stage-gated run for this stage across the document and hold when finished"
+          >
+            {runDocStageMut.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+            Run Stage (Hold)
+          </Button>
+        </div>
         <Button size="sm" variant="outline" className="gap-1.5 text-xs"
           onClick={() => { setExportIncludeImages(false); setExportDialogOpen(true); }}
           disabled={documentId === 0}

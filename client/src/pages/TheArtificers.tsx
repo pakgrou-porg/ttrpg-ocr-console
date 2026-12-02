@@ -16,6 +16,7 @@ import {
   Cpu, Plus, Trash2, TestTube, Key, Loader2, CheckCircle2, XCircle,
   Wifi, Search, ChevronDown, ChevronUp, Zap, Edit, Info, GitBranch, Star,
   Eye, RefreshCw, AlertCircle, BarChart2, RotateCcw, Terminal,
+  Wand2, ScrollText, Download, FlaskConical, Hammer,
 } from "lucide-react";
 import { PipelineVisualization } from "@/components/PipelineVisualization";
 import TheAssignments from "./TheAssignments";
@@ -645,6 +646,391 @@ function ProviderFormFields({
 
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
+// ─── Fleet Presets & Corpus Forge Tab (stageProfiles.ts / corpusAdapter.ts) ───
+
+const PRESET_MODES = [
+  { value: "local_fleet", label: "Local Fleet", icon: Cpu, cls: "border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10" },
+  { value: "google_hybrid", label: "Google Hybrid", icon: Zap, cls: "border-sky-500/40 text-sky-400 hover:bg-sky-500/10" },
+  { value: "tuned_lora", label: "Tuned LoRA", icon: Wand2, cls: "border-purple-500/40 text-purple-400 hover:bg-purple-500/10" },
+] as const;
+
+const EXPORT_STAGES = ["layout_analysis", "bbox_detection", "ocr_extraction", "tabular_extraction", "content_break_detect"] as const;
+
+function FleetPresetsTab() {
+  const { data, isLoading } = trpc.inscriptions.listProfiles.useQuery();
+  const { data: documents } = trpc.library.listDocuments.useQuery();
+  const { data: providers } = trpc.providers.list.useQuery();
+  const utils = trpc.useUtils();
+
+  const [applyingKey, setApplyingKey] = useState<string | null>(null);
+  const applyMutation = trpc.inscriptions.applyProfilePreset.useMutation({
+    onSuccess: (res, vars) => {
+      const bound = res.preset.recommendedProviderNames.primary;
+      const missing = res.preset.inscription.primaryProviderId == null;
+      toast.success(
+        `Inscription applied: ${vars.stage} → ${vars.mode}` +
+          (bound ? ` (${bound}${missing ? " — provider not forged yet, id left null" : ""})` : ""),
+      );
+      utils.assignments.invalidate();
+      utils.prompts.invalidate();
+      setApplyingKey(null);
+    },
+    onError: (e) => { toast.error(e.message); setApplyingKey(null); },
+  });
+
+  // Corpus Forge state
+  const [backfillDryRun, setBackfillDryRun] = useState(true);
+  const backfillMutation = trpc.corpus.adaptAndBackfill.useMutation({
+    onSuccess: (s) => toast.success(
+      s.dryRun
+        ? `Dry run: ${s.pagesUpdated} of ${s.pagesScanned} pages would change.`
+        : `Corpus adapted — ${s.pagesUpdated} pages updated, ${s.splitsAssigned} splits assigned.`,
+    ),
+    onError: (e) => toast.error(e.message),
+  });
+  const backfillSummary = backfillMutation.data;
+
+  const [embedDocId, setEmbedDocId] = useState<string>("");
+  const [forceReembed, setForceReembed] = useState(false);
+  const embedMutation = trpc.arkanum.embedDocument.useMutation({
+    onSuccess: (r) => {
+      toast.success(`Embedded ${r.summariesEmbedded} summaries + ${r.blocksEmbedded} blocks via ${r.providerName} (${r.dimensions}d).`);
+    },
+    onError: (e) => toast.error(e.message),
+  });
+
+  const [exportStage, setExportStage] = useState<string>("layout_analysis");
+  const [exportSplit, setExportSplit] = useState<string>("any");
+  const [approvedOnly, setApprovedOnly] = useState(true);
+  const exportMutation = trpc.corpus.exportStageDataset.useMutation({
+    onSuccess: (res, vars) => {
+      if (!res.recordCount) {
+        toast.warning(`No records to export for ${vars.stage}${vars.split ? ` (${vars.split})` : ""}${res.skippedMalformed ? ` — ${res.skippedMalformed} malformed skipped` : ""}.`);
+        return;
+      }
+      const blob = new Blob([res.jsonl], { type: "application/x-ndjson" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `korpus-${vars.stage}${vars.split ? `-${vars.split}` : ""}.jsonl`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success(`${res.recordCount} SFT records exported (${res.documentIds.length} documents).`);
+    },
+    onError: (e) => toast.error(e.message),
+  });
+
+  if (isLoading) {
+    return (
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="h-48 rounded-lg bg-muted/20 border border-border/40 animate-pulse" />
+        ))}
+      </div>
+    );
+  }
+
+  const profiles = data?.profiles ?? [];
+  const fleetPresets = data?.fleetPresets ?? [];
+
+  return (
+    <div className="space-y-6">
+      {/* ── Canonical Stage Profiles ─────────────────────────────────────── */}
+      <div>
+        <div className="flex items-center gap-2 mb-1">
+          <Wand2 className="h-5 w-5 text-purple-400" />
+          <h2 className="text-lg font-semibold">Canonical Stage Profiles</h2>
+        </div>
+        <p className="text-sm text-muted-foreground mb-4">
+          Each pipeline stage carries a versioned inscription: canonical prompt, sampling contract,
+          and recommended fleet/cloud/LoRA models. Apply a preset to write the inscription — providers
+          are bound by preset name against forged Artificers (unknown providers stay null).
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {profiles.map((p) => (
+            <Card key={p.stage} className="bg-card/50 backdrop-blur-sm border-border/50">
+              <CardHeader className="pb-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <CardTitle className="text-base flex items-center gap-2">
+                      {p.displayName}
+                      <Badge variant="outline" className="font-mono text-[10px]">{p.modality}</Badge>
+                      {p.phase > 0 && (
+                        <Badge variant="outline" className="font-mono text-[10px] border-amber-500/40 text-amber-400">P{p.phase}</Badge>
+                      )}
+                    </CardTitle>
+                    <p className="font-mono text-[11px] text-muted-foreground mt-0.5">{p.stage}</p>
+                  </div>
+                  {p.recommendedModels.tunedLoRAAdapter && (
+                    <Badge className="bg-purple-500/15 text-purple-400 border border-purple-500/30 font-mono text-[10px]">
+                      LoRA
+                    </Badge>
+                  )}
+                </div>
+                <CardDescription className="text-xs line-clamp-2 mt-1">{p.description}</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3 text-xs">
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10px] text-muted-foreground">
+                  <span className="px-1.5 py-0.5 rounded bg-muted/40 border border-border/40">temp {p.recommendedSampling.temperature}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-muted/40 border border-border/40">max_tok {p.recommendedSampling.maxTokens}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-muted/40 border border-border/40">top_p {p.recommendedSampling.llmSettings.top_p}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-muted/40 border border-border/40">min_p {p.recommendedSampling.llmSettings.min_p}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-muted/40 border border-border/40">pres {p.recommendedSampling.llmSettings.presence_penalty}</span>
+                  {p.recommendedSampling.llmSettings.response_format && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-400">JSON</span>
+                  )}
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-muted-foreground">
+                    <ScrollText className="h-3 w-3 text-amber-400 shrink-0" />
+                    <span className="truncate">prompt: <span className="font-mono text-foreground/80">{p.promptName}</span></span>
+                  </div>
+                  <div className="flex items-center gap-2 text-muted-foreground">
+                    <Cpu className="h-3 w-3 text-emerald-400 shrink-0" />
+                    <span className="truncate">local: <span className="font-mono text-foreground/80">{p.recommendedModels.localPrimary.modelId}</span> · {p.recommendedModels.localPrimary.hostLabel}</span>
+                  </div>
+                  <div className="flex items-center gap-2 text-muted-foreground">
+                    <Zap className="h-3 w-3 text-sky-400 shrink-0" />
+                    <span className="truncate">cloud: <span className="font-mono text-foreground/80">{p.recommendedModels.googleCloudTeacher.modelId}</span></span>
+                  </div>
+                  {p.recommendedModels.tunedLoRAAdapter && (
+                    <div className="flex items-center gap-2 text-muted-foreground">
+                      <Wand2 className="h-3 w-3 text-purple-400 shrink-0" />
+                      <span className="truncate">lora: <span className="font-mono text-foreground/80">{p.recommendedModels.tunedLoRAAdapter}</span></span>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2 text-muted-foreground">
+                    <Eye className="h-3 w-3 text-amber-400 shrink-0" />
+                    <span>input: <span className="font-mono text-foreground/80">{p.inputImagePolicy.replace(/_/g, " ")}</span></span>
+                  </div>
+                </div>
+                <div className="flex gap-2 pt-1">
+                  {PRESET_MODES.map((m) => {
+                    const key = `${p.stage}:${m.value}`;
+                    const Icon = m.icon;
+                    return (
+                      <Button
+                        key={m.value}
+                        variant="outline"
+                        size="sm"
+                        className={`gap-1.5 text-[11px] h-7 ${m.cls}`}
+                        disabled={applyMutation.isPending}
+                        onClick={() => { setApplyingKey(key); applyMutation.mutate({ stage: p.stage, mode: m.value }); }}
+                      >
+                        {applyingKey === key ? <Loader2 className="h-3 w-3 animate-spin" /> : <Icon className="h-3 w-3" />}
+                        {m.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      </div>
+
+      {/* ── Corpus Forge ─────────────────────────────────────────────────── */}
+      <Card className="bg-card/50 backdrop-blur-sm border-border/50">
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Hammer className="h-5 w-5 text-amber-400" />
+            Corpus Forge
+          </CardTitle>
+          <CardDescription>
+            Normalize legacy records into Phase 3 shapes, embed the corpus for hybrid search, and
+            export stage-specific Unsloth SFT datasets.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-6">
+          {/* Backfill */}
+          <div className="rounded-md border border-border/50 bg-muted/10 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="text-sm">Adapt &amp; backfill corpus (layoutMetadata · contentRegions · continuityFlags · datasetSplit)</div>
+              <div className="flex items-center gap-3">
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Switch checked={backfillDryRun} onCheckedChange={setBackfillDryRun} />
+                  Dry run
+                </label>
+                <Button
+                  size="sm"
+                  variant={backfillDryRun ? "outline" : "default"}
+                  disabled={backfillMutation.isPending}
+                  onClick={() => backfillMutation.mutate({ dryRun: backfillDryRun })}
+                >
+                  {backfillMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <FlaskConical className="h-4 w-4 mr-2" />}
+                  {backfillDryRun ? "Scan" : "Apply"}
+                </Button>
+              </div>
+            </div>
+            {backfillSummary && (
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px] font-mono">
+                {[
+                  ["docs", backfillSummary.documentsScanned],
+                  ["pages", backfillSummary.pagesScanned],
+                  ["changed", backfillSummary.pagesUpdated],
+                  ["failed", backfillSummary.pagesFailed],
+                  ["regions", backfillSummary.regionsNormalized],
+                  ["tables", backfillSummary.tablesAligned],
+                  ["continuity", backfillSummary.continuityBackfilled],
+                  ["layouts", backfillSummary.layoutsSynthesized],
+                  ["hitl", backfillSummary.hitlReconciled],
+                  ["splits", backfillSummary.splitsAssigned],
+                ].map(([label, value]) => (
+                  <div key={String(label)} className={`rounded border px-2 py-1 ${Number(value) > 0 && label !== "failed" ? "border-emerald-500/30 text-emerald-400" : label === "failed" && Number(value) > 0 ? "border-destructive/40 text-destructive" : "border-border/40 text-muted-foreground"}`}>
+                    {label}: {String(value)}
+                  </div>
+                ))}
+              </div>
+            )}
+            {!backfillDryRun && backfillSummary && (
+              <p className="text-[11px] text-amber-400/80">Live run wrote changes to document_pages.</p>
+            )}
+          </div>
+
+          {/* Embedding */}
+          <div className="rounded-md border border-border/50 bg-muted/10 p-3 space-y-2">
+            <div className="text-sm">Embed document content (pgvector · {`vector(768)`})</div>
+            <div className="flex items-center gap-3 flex-wrap">
+              <Select value={embedDocId} onValueChange={setEmbedDocId}>
+                <SelectTrigger className="w-[280px] bg-background/50 border-border/50 h-9">
+                  <SelectValue placeholder="Select a volume…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {(documents ?? []).map((d) => (
+                    <SelectItem key={d.id} value={String(d.id)}>
+                      {d.title || d.filename}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Switch checked={forceReembed} onCheckedChange={setForceReembed} />
+                Force re-embed
+              </label>
+              <Button
+                size="sm"
+                variant="outline"
+                className="gap-2 border-emerald-500/40 text-emerald-400"
+                disabled={!embedDocId || embedMutation.isPending}
+                onClick={() => embedMutation.mutate({ documentId: Number(embedDocId), forceReembed })}
+              >
+                {embedMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Zap className="h-4 w-4" />}
+                Generate Embeddings
+              </Button>
+            </div>
+            {embedMutation.data && (
+              <div className="text-[11px] font-mono text-muted-foreground">
+                {embedMutation.data.summariesEmbedded} summaries · {embedMutation.data.blocksEmbedded} blocks embedded
+                ({embedMutation.data.summariesFailed + embedMutation.data.blocksFailed} failed)
+                via {embedMutation.data.providerName} — {embedMutation.data.model}
+              </div>
+            )}
+          </div>
+
+          {/* Stage dataset export */}
+          <div className="rounded-md border border-border/50 bg-muted/10 p-3 space-y-2">
+            <div className="text-sm">Export stage-specific SFT dataset (JSONL)</div>
+            <div className="flex items-center gap-3 flex-wrap">
+              <Select value={exportStage} onValueChange={setExportStage}>
+                <SelectTrigger className="w-[220px] bg-background/50 border-border/50 h-9">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {EXPORT_STAGES.map((s) => (
+                    <SelectItem key={s} value={s}>{s.replace(/_/g, " ")}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Select value={exportSplit} onValueChange={setExportSplit}>
+                <SelectTrigger className="w-[140px] bg-background/50 border-border/50 h-9">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="any">All splits</SelectItem>
+                  <SelectItem value="train">train</SelectItem>
+                  <SelectItem value="val">val</SelectItem>
+                  <SelectItem value="test">test</SelectItem>
+                </SelectContent>
+              </Select>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Switch checked={approvedOnly} onCheckedChange={setApprovedOnly} />
+                Human-approved only
+              </label>
+              <Button
+                size="sm"
+                variant="outline"
+                className="gap-2 border-purple-500/40 text-purple-400"
+                disabled={exportMutation.isPending}
+                onClick={() => exportMutation.mutate({
+                  stage: exportStage as typeof EXPORT_STAGES[number],
+                  split: exportSplit !== "any" ? (exportSplit as "train" | "val" | "test") : undefined,
+                  approvedOnly,
+                })}
+              >
+                {exportMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                Export
+              </Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* ── Fleet Provider Presets ───────────────────────────────────────── */}
+      <Card className="bg-card/50 backdrop-blur-sm border-border/50">
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Cpu className="h-5 w-5 text-emerald-400" />
+            Recommended Fleet Providers
+          </CardTitle>
+          <CardDescription>
+            The provider endpoints the presets expect. Forge any missing ones in the Artificers tab,
+            then re-apply a preset to bind its inscription.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-left text-muted-foreground border-b border-border/50">
+                  <th className="py-2 pr-3 font-medium">Preset</th>
+                  <th className="py-2 pr-3 font-medium">Host</th>
+                  <th className="py-2 pr-3 font-medium">Endpoint · Model</th>
+                  <th className="py-2 pr-3 font-medium">Forged</th>
+                  <th className="py-2 font-medium">Stages</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fleetPresets.map((fp) => {
+                  const exists = (providers ?? []).some((p: any) => p.name === fp.name);
+                  return (
+                    <tr key={fp.name} className="border-b border-border/30">
+                      <td className="py-2 pr-3 font-mono text-foreground/90">{fp.name}</td>
+                      <td className="py-2 pr-3 text-muted-foreground">{fp.hostSystem}</td>
+                      <td className="py-2 pr-3 font-mono text-muted-foreground">
+                        {fp.endpointUrl} · {fp.modelId}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {exists ? (
+                          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                        ) : (
+                          <XCircle className="h-4 w-4 text-muted-foreground/50" />
+                        )}
+                      </td>
+                      <td className="py-2 text-muted-foreground">{fp.recommendedStages.join(", ")}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
 export default function TheArtificers() {
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isEditOpen, setIsEditOpen] = useState(false);
@@ -909,7 +1295,7 @@ export default function TheArtificers() {
 
       {/* Tabs: Providers list + Incantations + Assignments + Pipeline Map */}
       <Tabs defaultValue="providers" className="space-y-4">
-        <TabsList className="grid w-full max-w-2xl grid-cols-4">
+        <TabsList className="grid w-full max-w-3xl grid-cols-5">
           <TabsTrigger value="providers" className="gap-2">
             <Cpu className="h-4 w-4" /> Artificers
           </TabsTrigger>
@@ -918,6 +1304,9 @@ export default function TheArtificers() {
           </TabsTrigger>
           <TabsTrigger value="assignments" className="gap-2">
             <GitBranch className="h-4 w-4" /> Assignments
+          </TabsTrigger>
+          <TabsTrigger value="presets" className="gap-2">
+            <Wand2 className="h-4 w-4" /> Fleet Presets
           </TabsTrigger>
           <TabsTrigger value="pipeline" className="gap-2" onClick={() => refetchTopology()}>
             <GitBranch className="h-4 w-4" /> Pipeline Map
@@ -1270,6 +1659,11 @@ export default function TheArtificers() {
         {/* ── Assignments Tab ───────────────────────────────────────── */}
         <TabsContent value="assignments">
           <TheAssignments />
+        </TabsContent>
+
+        {/* ── Fleet Presets Tab (stage inscriptions + corpus forge) ──── */}
+        <TabsContent value="presets">
+          <FleetPresetsTab />
         </TabsContent>
 
         {/* ── Pipeline Map Tab ──────────────────────────────────────── */}
