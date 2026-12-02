@@ -1,0 +1,52 @@
+{
+  "stage": "layout_analysis",
+  "split": "val",
+  "top_confusions": [
+    [
+      "mixed -> body_text",
+      1
+    ]
+  ],
+  "flag_false_negatives": {
+    "has_list": 2,
+    "has_image_or_art": 6,
+    "has_table": 2,
+    "has_advertisement": 1,
+    "has_sidebar": 2
+  },
+  "flag_false_positives": {
+    "has_image_or_art": 2
+  },
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5984,
+      "pageNumber": 128,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 1,
+      "pred_columns": 2
+    },
+    {
+      "documentId": 381,
+      "pageId": 7062,
+      "pageNumber": 388,
+      "gt_layout": "mixed",
+      "pred_layout": "body_text",
+      "gt_columns": 1,
+      "pred_columns": 3
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [
+      "mixed"
+    ],
+    "oversample_missing_flags": [
+      "has_image_or_art",
+      "has_list",
+      "has_table"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in ['mixed'] or positive flags in ['has_image_or_art', 'has_list', 'has_table'] by 2x in the next QLoRA round."
+  }
+}

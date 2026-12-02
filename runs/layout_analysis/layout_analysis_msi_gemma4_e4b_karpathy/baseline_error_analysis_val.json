@@ -1,0 +1,259 @@
+{
+  "stage": "layout_analysis",
+  "split": "val",
+  "top_confusions": [
+    [
+      "body_text -> illustration_with_text",
+      1
+    ]
+  ],
+  "flag_false_negatives": {
+    "has_table": 18,
+    "has_list": 3,
+    "has_image_or_art": 13,
+    "has_sidebar": 3
+  },
+  "flag_false_positives": {
+    "has_image_or_art": 4,
+    "has_advertisement": 1
+  },
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5736,
+      "pageNumber": 10,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 343,
+      "pageId": 5798,
+      "pageNumber": 32,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 343,
+      "pageId": 5881,
+      "pageNumber": 75,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 343,
+      "pageId": 5952,
+      "pageNumber": 106,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 344,
+      "pageId": 5778,
+      "pageNumber": 22,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 344,
+      "pageId": 5851,
+      "pageNumber": 65,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 344,
+      "pageId": 5994,
+      "pageNumber": 138,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 344,
+      "pageId": 6034,
+      "pageNumber": 178,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 344,
+      "pageId": 6080,
+      "pageNumber": 224,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 345,
+      "pageId": 6120,
+      "pageNumber": 24,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 345,
+      "pageId": 6150,
+      "pageNumber": 54,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6706,
+      "pageNumber": 32,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6736,
+      "pageNumber": 62,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6776,
+      "pageNumber": 102,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6816,
+      "pageNumber": 142,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6846,
+      "pageNumber": 172,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6887,
+      "pageNumber": 213,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6918,
+      "pageNumber": 244,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6961,
+      "pageNumber": 287,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 7002,
+      "pageNumber": 328,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 7033,
+      "pageNumber": 359,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 391,
+      "pageId": 7514,
+      "pageNumber": 15,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 392,
+      "pageId": 7503,
+      "pageNumber": 4,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 392,
+      "pageId": 7569,
+      "pageNumber": 40,
+      "gt_layout": "body_text",
+      "pred_layout": "illustration_with_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    },
+    {
+      "documentId": 392,
+      "pageId": 7628,
+      "pageNumber": 72,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 2,
+      "pred_columns": 1
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [
+      "body_text"
+    ],
+    "oversample_missing_flags": [
+      "has_table",
+      "has_image_or_art",
+      "has_list"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in ['body_text'] or positive flags in ['has_table', 'has_image_or_art', 'has_list'] by 2x in the next QLoRA round."
+  }
+}

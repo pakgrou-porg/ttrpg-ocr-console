@@ -1,0 +1,24 @@
+{
+  "stage": "layout_analysis",
+  "split": "val",
+  "top_confusions": [],
+  "flag_false_negatives": {
+    "has_table": 4,
+    "has_list": 2,
+    "has_image_or_art": 1
+  },
+  "flag_false_positives": {
+    "has_list": 3
+  },
+  "sample_failures": [],
+  "recommended_adjustments": {
+    "oversample_layout_types": [],
+    "oversample_missing_flags": [
+      "has_table",
+      "has_list",
+      "has_image_or_art"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in [] or positive flags in ['has_table', 'has_list', 'has_image_or_art'] by 2x in the next QLoRA round."
+  }
+}

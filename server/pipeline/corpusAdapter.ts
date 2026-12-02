@@ -345,6 +345,40 @@ export function adaptExistingPageRecord(
   const headerTexts = contentRegions.filter(r => r.type === "header").map(regionText).filter(Boolean);
   const footerTexts = contentRegions.filter(r => r.type === "footer").map(regionText).filter(Boolean);
 
+function inferColumnsFromRegions(regions: any[]): number | null {
+  const bodyCands = regions.filter(r => {
+    const b = r?.bbox;
+    if (!b || typeof b.x !== "number" || typeof b.w !== "number") return false;
+    const t = String(r.type ?? "").toLowerCase();
+    if (t === "page_number" || t === "header" || t === "footer" || t === "illustration" || t === "map" || t === "graphic") {
+      return false;
+    }
+    return b.w >= 15 && b.w <= 56 && (b.h ?? 0) >= 2.0;
+  });
+  if (bodyCands.length < 2) return null;
+
+  const col3Blocks = bodyCands.filter(r => {
+    const t = String(r.type ?? "").toLowerCase();
+    return r.bbox.w >= 16 && r.bbox.w <= 34 && ["paragraph", "list", "stat_block", "sidebar", "callout"].includes(t);
+  });
+  const col2Blocks = bodyCands.filter(r => r.bbox.w >= 35 && r.bbox.w <= 55);
+
+  if (col3Blocks.length >= 3 && col3Blocks.length > col2Blocks.length) {
+    const hasLeft3 = col3Blocks.some(r => r.bbox.x + r.bbox.w / 2 < 34);
+    const hasMid3 = col3Blocks.some(r => {
+      const cx = r.bbox.x + r.bbox.w / 2;
+      return cx >= 34 && cx <= 66;
+    });
+    const hasRight3 = col3Blocks.some(r => r.bbox.x + r.bbox.w / 2 > 66);
+    if (hasLeft3 && hasMid3 && hasRight3) return 3;
+  }
+
+  const hasLeft2 = bodyCands.some(r => r.bbox.x + r.bbox.w / 2 < 48);
+  const hasRight2 = bodyCands.some(r => r.bbox.x + r.bbox.w / 2 > 52);
+  if (hasLeft2 && hasRight2) return 2;
+
+  return 1;
+}
   // ── Canonical layoutMetadata synthesis. ──
   const correctedLayout = normalizeLayoutCorrection(csd.layout_correction);
   const candidateBases: Array<[Record<string, unknown> | null, AdaptProvenance["layoutSource"]]> = [
@@ -373,10 +407,18 @@ export function adaptExistingPageRecord(
     contentRegions.some(r => r.type === "list") ||
     asArray((structuredSource as any)?.content_blocks).some(b => String(b?.block_type ?? b?.type) === "list");
 
-  const rawColumns = Number(base?.[0]?.columns);
-  const columns = Number.isFinite(rawColumns)
-    ? Math.max(1, Math.min(4, Math.round(rawColumns)))
-    : legacyType?.impliedColumns ?? 1;
+  const inferredCols = inferColumnsFromRegions(contentRegions);
+  const explicitHitlColumns = Number(correctedLayout?.columns);
+  const rawBaseColumns = Number(base?.[0]?.columns);
+  const columns = Number.isFinite(explicitHitlColumns) && explicitHitlColumns >= 1
+    ? Math.max(1, Math.min(4, Math.round(explicitHitlColumns)))
+    : legacyType?.impliedColumns
+      ? legacyType.impliedColumns
+      : inferredCols !== null
+        ? inferredCols
+        : Number.isFinite(rawBaseColumns) && rawBaseColumns >= 1
+          ? Math.max(1, Math.min(4, Math.round(rawBaseColumns)))
+          : 1;
 
   const baseNotes = typeof base?.[0]?.reading_flow_notes === "string" ? (base![0].reading_flow_notes as string) : null;
   const baseNotesAlt = typeof base?.[0]?.notes === "string" ? (base![0].notes as string) : null;

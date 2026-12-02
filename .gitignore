@@ -114,3 +114,11 @@ temp/
 
 # Manus version file (auto-generated, not part of source)
 client/public/__manus__/version.json
+
+# Large dataset exports and LoRA weight binaries (keep reports, ledger & leaderboard in git)
+data/datasets/
+runs/**/adapter/
+runs/**/checkpoints/
+runs/promoted/
+*.safetensors
+*.gguf
