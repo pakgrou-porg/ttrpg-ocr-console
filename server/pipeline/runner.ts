@@ -3774,12 +3774,128 @@ export async function exportDocumentAsUnsloth(documentId: number): Promise<strin
  *   - tabular_extraction (VLM: cropped table/stat_block region image → table JSON)
  *   - content_break_detect (Text LLM: structured block skeleton + prev page tail → structural_breaks & jump continuity JSON)
  */
+function normalizeOcrStructuredDataForTraining(structured: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...structured };
+  const rawBlocks = Array.isArray(structured.content_blocks) ? (structured.content_blocks as any[]) : [];
+  const BLOCK_TYPE_MAP: Record<string, string> = {
+    "list-item": "list",
+    "list_item": "list",
+    "bullet": "list",
+    "subheader": "subheading",
+    "sub_heading": "subheading",
+    "running_header": "header",
+    "running_footer": "footer",
+    "page-number": "page_number",
+    "stat-block": "stat_line",
+    "stat_block": "stat_line",
+    "box": "callout",
+    "boxed_text": "callout",
+  };
+  const VALID_BLOCK_TYPES = new Set([
+    "heading", "subheading", "paragraph", "list", "sidebar", "callout",
+    "caption", "stat_line", "rule_term", "footnote", "header", "footer",
+    "page_number", "table",
+  ]);
+  out.content_blocks = rawBlocks
+    .filter((b: any) => b && typeof b === "object")
+    .map((b: any) => {
+      const rawType = String(b.block_type ?? b.type ?? "paragraph").trim().toLowerCase();
+      const mapped = BLOCK_TYPE_MAP[rawType] ?? rawType;
+      const block_type = VALID_BLOCK_TYPES.has(mapped) ? mapped : "paragraph";
+      return {
+        ...b,
+        block_type,
+        text: typeof b.text === "string" ? b.text : typeof b.content === "string" ? b.content : "",
+      };
+    });
+  return out;
+}
+
+function normalizeTabularTargetForTraining(targetTable: any, reg: any): Record<string, unknown> {
+  const rawType = String(
+    targetTable?.table_type ?? targetTable?.block_type ?? targetTable?.type ?? reg?.type ?? "other",
+  ).trim().toLowerCase();
+  const VALID_TABLE_TYPES = new Set([
+    "stat_block", "spell_list", "equipment", "combat", "saving_throw",
+    "ability_score", "class_features", "random_table", "table", "other",
+  ]);
+  const table_type = rawType === "stat_block" || reg?.type === "stat_block"
+    ? "stat_block"
+    : VALID_TABLE_TYPES.has(rawType) && rawType !== "table"
+      ? rawType
+      : "other";
+
+  const title = String(targetTable?.title ?? targetTable?.caption ?? reg?.label ?? "").trim();
+  let column_headers: string[] = Array.isArray(targetTable?.column_headers)
+    ? targetTable.column_headers.map((h: any) => String(h ?? ""))
+    : Array.isArray(targetTable?.headers)
+      ? targetTable.headers.map((h: any) => String(h ?? ""))
+      : [];
+
+  let rows: any[] = Array.isArray(targetTable?.rows)
+    ? targetTable.rows
+    : Array.isArray(targetTable?.data)
+      ? targetTable.data
+      : [];
+
+  if (rows.length === 0 && targetTable && typeof targetTable === "object") {
+    if (targetTable.fields && typeof targetTable.fields === "object") {
+      rows = Object.entries(targetTable.fields).map(([k, v]) => ({ Field: String(k), Value: String(v ?? "") }));
+      if (column_headers.length === 0) column_headers = ["Field", "Value"];
+    } else if (typeof targetTable.text === "string" && targetTable.text.trim()) {
+      rows = targetTable.text
+        .trim()
+        .split(/\r?\n/)
+        .map((ln: string) => ln.trim())
+        .filter(Boolean)
+        .map((ln: string) => {
+          const idx = ln.indexOf(":");
+          return idx > 0
+            ? { Field: ln.slice(0, idx).trim(), Value: ln.slice(idx + 1).trim() }
+            : { Field: "Line", Value: ln };
+        });
+      if (column_headers.length === 0) column_headers = ["Field", "Value"];
+    }
+  }
+
+  if (column_headers.length === 0 && rows.length > 0 && typeof rows[0] === "object" && !Array.isArray(rows[0])) {
+    column_headers = Object.keys(rows[0]);
+  }
+
+  return {
+    table_type,
+    title,
+    column_headers,
+    rows,
+    footnotes: Array.isArray(targetTable?.footnotes) ? targetTable.footnotes : [],
+    confidence: typeof targetTable?.confidence === "number" ? targetTable.confidence : 95,
+  };
+}
+
+async function encodePageImageForTraining(imagePath: string): Promise<string> {
+  const sharp = await loadSharp();
+  if (sharp) {
+    try {
+      const buf = await sharp(imagePath)
+        .resize({ width: 1344, height: 1344, fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 84 })
+        .toBuffer();
+      return `data:image/jpeg;base64,${buf.toString("base64")}`;
+    } catch {
+      // Fall back to raw file read below
+    }
+  }
+  const imgBytes = await readFile(imagePath);
+  return `data:image/png;base64,${imgBytes.toString("base64")}`;
+}
+
 export async function exportStageDatasetAsJsonl(params: {
   documentId: number;
   stage: PrimaryPipelineStage;
   approvedOnly?: boolean;
+  split?: "train" | "val" | "test";
 }): Promise<string> {
-  const { documentId, stage, approvedOnly = false } = params;
+  const { documentId, stage, approvedOnly = false, split } = params;
   const doc = await getDocumentById(documentId);
   const allPages = (await getPagesByDocumentId(documentId))
     .filter(p => (p.partIndex ?? 0) === 0)
@@ -3791,14 +3907,25 @@ export async function exportStageDatasetAsJsonl(params: {
 
   const lines: string[] = [];
   let prevRawText: string | null = null;
+  let prevEnvelope: { runningHeader: string | null; runningFooter: string | null } = {
+    runningHeader: null,
+    runningFooter: null,
+  };
 
   for (const page of allPages) {
     const ocr = ocrMap.get(page.id);
     const isApproved = Boolean(page.annotatedForTraining || ocr?.ocrApprovedAt || ocr?.correctedAt);
     const currentRawText = ocr?.correctedText ?? ocr?.rawText ?? page.nativeText ?? null;
+    const pageSplit = (page.datasetSplit ?? "train") as "train" | "val" | "test";
+    const pageLayoutMeta = ((page as any).layoutMetadata as Record<string, unknown> | null) ?? {};
+    const curEnv = {
+      runningHeader: typeof pageLayoutMeta.running_header === "string" ? pageLayoutMeta.running_header : null,
+      runningFooter: typeof pageLayoutMeta.running_footer === "string" ? pageLayoutMeta.running_footer : null,
+    };
 
-    if (approvedOnly && !isApproved) {
+    if ((approvedOnly && !isApproved) || (split && pageSplit !== split)) {
       if (currentRawText) prevRawText = currentRawText;
+      prevEnvelope = curEnv;
       continue;
     }
 
@@ -3823,8 +3950,8 @@ export async function exportStageDatasetAsJsonl(params: {
     if (stage === "layout_analysis") {
       if (!page.rawPngUrl || !page.layoutType) continue;
       try {
-        const imgBytes = await readFile(page.rawPngUrl);
-        const imageEntry = { type: "image", image: `data:image/png;base64,${imgBytes.toString("base64")}` };
+        const dataUrl = await encodePageImageForTraining(page.rawPngUrl);
+        const imageEntry = { type: "image", image: dataUrl };
         lines.push(JSON.stringify({
           messages: [
             { role: "system", content: PROMPT_LAYOUT_ANALYSIS },
@@ -3845,8 +3972,8 @@ export async function exportStageDatasetAsJsonl(params: {
     } else if (stage === "bbox_detection") {
       if (!page.rawPngUrl || regions.length === 0) continue;
       try {
-        const imgBytes = await readFile(page.rawPngUrl);
-        const imageEntry = { type: "image", image: `data:image/png;base64,${imgBytes.toString("base64")}` };
+        const dataUrl = await encodePageImageForTraining(page.rawPngUrl);
+        const imageEntry = { type: "image", image: dataUrl };
         const bboxCtx = buildLayoutContextForBbox(layoutMeta, Number(layoutMeta.columns ?? 1));
         const userText = [
           bboxCtx,
@@ -3878,10 +4005,12 @@ export async function exportStageDatasetAsJsonl(params: {
       }
     } else if (stage === "ocr_extraction") {
       const imgPath = (page.wasPreprocessed && page.preprocessedPngUrl) ? page.preprocessedPngUrl : page.rawPngUrl;
-      if (!imgPath || !structured) continue;
+      if (!imgPath || !structured || typeof structured !== "object" || Array.isArray(structured)) continue;
+      const normStructured = normalizeOcrStructuredDataForTraining(structured as Record<string, unknown>);
+      if (!Array.isArray(normStructured.content_blocks) || normStructured.content_blocks.length === 0) continue;
       try {
-        const imgBytes = await readFile(imgPath);
-        const imageEntry = { type: "image", image: `data:image/png;base64,${imgBytes.toString("base64")}` };
+        const dataUrl = await encodePageImageForTraining(imgPath);
+        const imageEntry = { type: "image", image: dataUrl };
         lines.push(JSON.stringify({
           messages: [
             { role: "system", content: PROMPT_OCR_EXTRACTION },
@@ -3892,7 +4021,7 @@ export async function exportStageDatasetAsJsonl(params: {
                 { type: "text", text: "Extract all readable text from this page in reading order. Reply with ONLY a JSON object — start with { and end with }." },
               ],
             },
-            { role: "assistant", content: JSON.stringify(structured) },
+            { role: "assistant", content: JSON.stringify(normStructured) },
           ],
           metadata: { documentId, pageId: page.id, pageNumber: page.pageNumber, stage, split: page.datasetSplit ?? "train" },
         }));
@@ -3908,8 +4037,9 @@ export async function exportStageDatasetAsJsonl(params: {
         : [];
       for (let tIdx = 0; tIdx < tableRegions.length; tIdx++) {
         const reg = tableRegions[tIdx];
-        const targetTable = reg.extractedTable ?? tableBlocks[tIdx] ?? null;
-        if (!targetTable) continue;
+        const rawTargetTable = reg.extractedTable ?? tableBlocks[tIdx] ?? null;
+        if (!rawTargetTable) continue;
+        const targetTable = normalizeTabularTargetForTraining(rawTargetTable, reg);
         try {
           const cropPart = await cropRegionImage(imgPath, reg.bbox);
           lines.push(JSON.stringify({
@@ -3950,15 +4080,20 @@ export async function exportStageDatasetAsJsonl(params: {
         regions,
         nativeText: page.nativeText ?? null,
         runningContext: { chapter: null, section: null, subsection: null },
+        prevEnvelope,
+        currentEnvelope: curEnv,
       });
-      const breaks = Array.isArray(page.structuralBreaks) ? page.structuralBreaks : [];
+      const VALID_BREAK_TYPES = new Set(["chapter", "section", "subsection", "appendix"]);
+      const breaks = (Array.isArray(page.structuralBreaks) ? page.structuralBreaks : []).filter((b: any) =>
+        b && VALID_BREAK_TYPES.has(String(b.breakType ?? "").trim().toLowerCase()) && String(b.headingText ?? "").trim().length > 0,
+      );
       const cf = (page.continuityFlags ?? {}) as any;
       const targetJson = {
         page_number: page.pageNumber,
         printed_page_label: page.printedPageLabel ?? null,
         structural_breaks: breaks.map((b: any) => ({
-          break_type: b.breakType,
-          heading_text: b.headingText,
+          break_type: String(b.breakType).trim().toLowerCase(),
+          heading_text: String(b.headingText).trim(),
           author: b.author ?? null,
           position: b.position ?? 1,
           is_continuation_landing: Boolean(b.isContinuationLanding),
@@ -3984,6 +4119,7 @@ export async function exportStageDatasetAsJsonl(params: {
         metadata: { documentId, pageId: page.id, pageNumber: page.pageNumber, stage, split: page.datasetSplit ?? "train" },
       }));
       prevRawText = currentRawText;
+      prevEnvelope = curEnv;
     }
   }
 

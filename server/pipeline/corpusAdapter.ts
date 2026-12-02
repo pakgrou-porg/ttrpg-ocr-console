@@ -836,6 +836,7 @@ export async function exportCorpusStageJsonl(options: CorpusStageExportOptions):
       documentId,
       stage: options.stage,
       approvedOnly: options.approvedOnly ?? false,
+      split: options.split,
     });
     if (!raw || !raw.trim()) continue;
 

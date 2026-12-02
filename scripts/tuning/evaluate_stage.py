@@ -90,7 +90,11 @@ TABLE_TYPES: Tuple[str, ...] = (
     "ability_score", "class_features", "random_table", "other",
 )
 
-OCR_BLOCK_TYPES: Tuple[str, ...] = ("heading", "paragraph", "stat_line", "rule_term")
+OCR_BLOCK_TYPES: Tuple[str, ...] = (
+    "heading", "subheading", "paragraph", "list", "sidebar", "callout",
+    "caption", "stat_line", "rule_term", "footnote", "header", "footer",
+    "page_number", "table",
+)
 
 STAGES: Tuple[str, ...] = (
     "layout_analysis", "bbox_detection", "ocr_extraction",
