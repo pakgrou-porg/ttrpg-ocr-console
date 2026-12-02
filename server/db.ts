@@ -704,7 +704,12 @@ export async function getActiveIngestionJobs() {
   return db.select().from(ingestionJobs)
     .where(and(
       ne(ingestionJobs.status, "completed"),
-      ne(ingestionJobs.status, "failed")
+      ne(ingestionJobs.status, "failed"),
+      ne(ingestionJobs.status, "cancelled"),
+      ne(ingestionJobs.status, "paused"),
+      ne(ingestionJobs.status, "stage_held"),
+      ne(ingestionJobs.status, "review"),
+      ne(ingestionJobs.status, "hitl_review"),
     ))
     .orderBy(desc(ingestionJobs.createdAt));
 }
@@ -2145,7 +2150,7 @@ export async function resolveContentSummaryBoundaries(documentId: number, totalP
     let endPage = totalPages;
     for (let j = i + 1; j < all.length; j++) {
       const next = all[j];
-      if ((LEVEL_DEPTH[next.levelType] ?? 5) <= curDepth && next.startPageNumber > cur.startPageNumber) {
+      if ((LEVEL_DEPTH[next.levelType] ?? 5) <= curDepth && next.startPageNumber >= cur.startPageNumber) {
         endPage = Math.max(cur.startPageNumber, next.startPageNumber - 1);
         break;
       }

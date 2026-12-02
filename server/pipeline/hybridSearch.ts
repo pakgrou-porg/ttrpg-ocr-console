@@ -362,6 +362,45 @@ function normalizeRowToCard(row: Record<string, unknown>, fallbackScore = 0): Ar
 
 // ─── 2. Hybrid Arkanum Search (Keyword/tsvector + JSONB + pgvector RRF) ──────
 
+const QUESTION_STOP_WORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "describe",
+  "did", "do", "does", "explain", "for", "from", "get", "give", "gives", "grant",
+  "grants", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it",
+  "its", "many", "may", "might", "much", "must", "of", "on", "or", "rule",
+  "rules", "shall", "should", "tell", "that", "the", "their", "them", "there",
+  "these", "they", "this", "to", "us", "was", "we", "were", "what", "when",
+  "where", "which", "who", "whom", "why", "will", "with", "work", "works", "would", "you", "your",
+]);
+
+/**
+ * Extracts core domain keywords from a natural-language question or search query
+ * and builds both a strict phrase/AND query and a broad OR tsquery string (`tok1 | tok2 | ...`)
+ * so multi-clause questions still retrieve high-relevance passages.
+ */
+export function buildNaturalLanguageSearchQueries(rawQuery: string): {
+  coreQuery: string;
+  orTsQuery: string;
+} {
+  const cleaned = rawQuery
+    .replace(/[^\w\s+-]/g, " ")
+    .split(/\s+/)
+    .map(w => w.trim())
+    .filter(w => w.length >= 2);
+  const coreTokens = cleaned.filter(w => !QUESTION_STOP_WORDS.has(w.toLowerCase()));
+  const effectiveTokens = coreTokens.length > 0 ? coreTokens : cleaned;
+  const uniqueSafeTokens = Array.from(
+    new Set(
+      effectiveTokens
+        .map(w => w.replace(/[^a-zA-Z0-9]/g, "").toLowerCase())
+        .filter(w => w.length >= 2),
+    ),
+  );
+  return {
+    coreQuery: effectiveTokens.join(" ") || rawQuery.trim(),
+    orTsQuery: uniqueSafeTokens.join(" | ") || rawQuery.trim(),
+  };
+}
+
 function buildMetadataFilterConditions(params: {
   gameSystem?: string;
   documentType?: string;
@@ -409,7 +448,8 @@ export async function hybridArkanumSearch(
       : sql``;
 
   // ── Leg A: Keyword / tsvector + exact TTRPG mechanical substring + JSONB filter query ──
-  const likePattern = `%${queryText}%`;
+  const { coreQuery, orTsQuery } = buildNaturalLanguageSearchQueries(queryText);
+  const likePattern = `%${coreQuery}%`;
   const keywordSql = queryText
     ? sql`
         SELECT
@@ -427,7 +467,15 @@ export async function hybridArkanumSearch(
           d.document_type,
           dp.printed_page_label,
           dp.layout_metadata AS page_layout_metadata,
-          cs.heading_text AS section_heading,
+          COALESCE(
+            CASE
+              WHEN nh.start_page_number IS NOT NULL AND (cs.start_page_number IS NULL OR nh.start_page_number > cs.start_page_number)
+              THEN nh.content
+              ELSE cs.heading_text
+            END,
+            nh.content,
+            cs.heading_text
+          ) AS section_heading,
           COALESCE(cs.long_summary, cs.short_summary) AS section_summary,
           (
             ts_rank_cd(
@@ -438,14 +486,27 @@ export async function hybridArkanumSearch(
                 COALESCE(dcb.metadata->>'caption', '') || ' ' ||
                 COALESCE(dcb.metadata->>'runningHeader', '') || ' ' ||
                 COALESCE(dcb.table_data::text, '') || ' ' ||
-                COALESCE(cs.heading_text, '')
+                COALESCE(nh.content, cs.heading_text, '')
               ),
-              websearch_to_tsquery('english', ${queryText})
+              websearch_to_tsquery('english', ${coreQuery})
+            ) * 2.0 +
+            ts_rank_cd(
+              to_tsvector(
+                'english',
+                COALESCE(dcb.content, '') || ' ' ||
+                COALESCE(dcb.metadata->>'term', '') || ' ' ||
+                COALESCE(dcb.metadata->>'caption', '') || ' ' ||
+                COALESCE(dcb.metadata->>'runningHeader', '') || ' ' ||
+                COALESCE(dcb.table_data::text, '') || ' ' ||
+                COALESCE(nh.content, cs.heading_text, '')
+              ),
+              to_tsquery('english', ${orTsQuery})
             ) +
             CASE
               WHEN COALESCE(dcb.content, '') ILIKE ${likePattern}
                 OR COALESCE(dcb.metadata->>'term', '') ILIKE ${likePattern}
                 OR COALESCE(dcb.table_data::text, '') ILIKE ${likePattern}
+                OR COALESCE(nh.content, '') ILIKE ${likePattern}
               THEN 0.5
               ELSE 0.0
             END
@@ -456,21 +517,32 @@ export async function hybridArkanumSearch(
           ON dp.id = dcb.start_page_id
           OR (dcb.start_page_id IS NULL AND dp.document_id = dcb.document_id AND dp.page_number = dcb.start_page_number AND dp.part_index = 0)
         LEFT JOIN LATERAL (
-          SELECT s.heading_text, s.short_summary, s.long_summary
+          SELECT s.heading_text, s.short_summary, s.long_summary, s.start_page_number
           FROM content_summaries s
           WHERE s.document_id = dcb.document_id
             AND s.start_page_number <= dcb.start_page_number
             AND COALESCE(s.end_page_number, s.start_page_number) >= dcb.start_page_number
           ORDER BY
+            s.start_page_number DESC,
             CASE s.level_type
               WHEN 'subsection' THEN 3
               WHEN 'section' THEN 2
               WHEN 'chapter' THEN 1
               ELSE 0
-            END DESC,
-            s.start_page_number DESC
+            END DESC
           LIMIT 1
         ) cs ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT h.content, h.start_page_number
+          FROM document_content_blocks h
+          WHERE h.document_id = dcb.document_id
+            AND h.block_type = 'heading'
+            AND h.id <= dcb.id
+            AND h.start_page_number >= dcb.start_page_number - 3
+            AND LOWER(TRIM(BOTH ':' FROM TRIM(COALESCE(h.content, '')))) NOT IN ('combat', 'habitat/society', 'ecology', 'general', 'psionics summary', 'notes')
+          ORDER BY h.id DESC
+          LIMIT 1
+        ) nh ON TRUE
         WHERE (
           to_tsvector(
             'english',
@@ -479,12 +551,13 @@ export async function hybridArkanumSearch(
             COALESCE(dcb.metadata->>'caption', '') || ' ' ||
             COALESCE(dcb.metadata->>'runningHeader', '') || ' ' ||
             COALESCE(dcb.table_data::text, '') || ' ' ||
-            COALESCE(cs.heading_text, '')
-          ) @@ websearch_to_tsquery('english', ${queryText})
+            COALESCE(nh.content, cs.heading_text, '')
+          ) @@ to_tsquery('english', ${orTsQuery})
           OR COALESCE(dcb.content, '') ILIKE ${likePattern}
           OR COALESCE(dcb.metadata->>'term', '') ILIKE ${likePattern}
           OR COALESCE(dcb.table_data::text, '') ILIKE ${likePattern}
           OR COALESCE(cs.heading_text, '') ILIKE ${likePattern}
+          OR COALESCE(nh.content, '') ILIKE ${likePattern}
         )
         ${whereMetadataSql}
         ORDER BY rank_score DESC, dcb.id ASC

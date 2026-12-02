@@ -212,6 +212,10 @@ async function buildProviderCall(
   if (configuredModel) body.model = configuredModel;
   if (inscription.llmSettings) Object.assign(body, inscription.llmSettings);
   if (options?.overrideBody) Object.assign(body, options.overrideBody);
+  // Strip non-chat internal metadata keys before sending to OpenAI-compatible /chat/completions
+  for (const internalKey of ["lora_adapter", "vllm_max_lora_rank", "cloud_teacher_model", "dimensions"]) {
+    delete body[internalKey];
+  }
   const finalModel = cleanModelId(body.model);
   if (finalModel) body.model = finalModel;
   else delete body.model;
@@ -319,6 +323,19 @@ async function dispatchToProvider(
       if (!res.ok) {
         const retryText = await res.text().catch(() => "");
         const errMsg = `[${stage}] Provider ${provider.name} HTTP ${res.status}: ${retryText.slice(0, 1000)} (after dropping response_format)`;
+        logFailure(errMsg);
+        throw new Error(errMsg);
+      }
+    } else if (res.status === 400 && /min_p|logit_bias|repetition_penalty|speculative decoding|extra_forbidden|unrecognized request argument/i.test(errText)) {
+      // Provider (e.g. vLLM with speculative decoding) rejected non-standard sampling parameters like min_p or repetition_penalty.
+      console.warn(
+        `[invoke] ${stage} provider ${provider.name} rejected sampling parameters (${errText.slice(0, 140)}); retrying with standard OpenAI sampling keys only.`,
+      );
+      const { min_p: _mp, logit_bias: _lb, repetition_penalty: _rp, ...cleanBody } = body as any;
+      res = await postChat(cleanBody);
+      if (!res.ok) {
+        const retryText = await res.text().catch(() => "");
+        const errMsg = `[${stage}] Provider ${provider.name} HTTP ${res.status}: ${retryText.slice(0, 1000)} (after dropping non-standard sampling keys)`;
         logFailure(errMsg);
         throw new Error(errMsg);
       }
