@@ -1,0 +1,73 @@
+{
+  "stage": "layout_analysis",
+  "split": "val",
+  "top_confusions": [
+    [
+      "body_text -> two_column",
+      1
+    ]
+  ],
+  "flag_false_negatives": {
+    "has_image_or_art": 4,
+    "has_table": 3,
+    "has_advertisement": 1,
+    "has_sidebar": 2
+  },
+  "flag_false_positives": {
+    "has_list": 5,
+    "has_stat_block": 1,
+    "has_table": 1,
+    "has_image_or_art": 2,
+    "has_sidebar": 1
+  },
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5984,
+      "pageNumber": 128,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 1,
+      "pred_columns": 2
+    },
+    {
+      "documentId": 344,
+      "pageId": 6055,
+      "pageNumber": 199,
+      "gt_layout": "body_text",
+      "pred_layout": "body_text",
+      "gt_columns": 1,
+      "pred_columns": 2
+    },
+    {
+      "documentId": 345,
+      "pageId": 6204,
+      "pageNumber": 108,
+      "gt_layout": "body_text",
+      "pred_layout": "two_column",
+      "gt_columns": 2,
+      "pred_columns": 2
+    },
+    {
+      "documentId": 381,
+      "pageId": 7062,
+      "pageNumber": 388,
+      "gt_layout": "mixed",
+      "pred_layout": "mixed",
+      "gt_columns": 1,
+      "pred_columns": 4
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [
+      "body_text"
+    ],
+    "oversample_missing_flags": [
+      "has_image_or_art",
+      "has_table",
+      "has_sidebar"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in ['body_text'] or positive flags in ['has_image_or_art', 'has_table', 'has_sidebar'] by 2x in the next QLoRA round."
+  }
+}

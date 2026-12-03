@@ -119,6 +119,8 @@ client/public/__manus__/version.json
 data/datasets/
 runs/**/adapter/
 runs/**/checkpoints/
+runs/**/curated_train_*.jsonl
+runs/**/oversampled_train_*.jsonl
 runs/promoted/
 *.safetensors
 *.gguf

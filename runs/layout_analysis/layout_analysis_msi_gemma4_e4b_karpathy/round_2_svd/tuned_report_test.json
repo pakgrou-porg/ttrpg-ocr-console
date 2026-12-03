@@ -1,0 +1,22 @@
+{
+  "records": 20,
+  "components": {
+    "layout_type_accuracy": 0.95,
+    "column_exact_match": 0.9,
+    "element_flag_macro_f1": 0.461153,
+    "per_flag_f1": {
+      "has_table": 0.857143,
+      "has_stat_block": null,
+      "has_sidebar": 0.0,
+      "has_advertisement": null,
+      "has_image_or_art": 0.526316,
+      "has_list": null
+    }
+  },
+  "weights": {
+    "layout_type_accuracy": 0.45,
+    "column_exact_match": 0.25,
+    "element_flag_macro_f1": 0.3
+  },
+  "composite": 0.790846
+}

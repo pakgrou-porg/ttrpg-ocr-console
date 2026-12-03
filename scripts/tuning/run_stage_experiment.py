@@ -50,9 +50,10 @@ import train_stage_lora as tsl  # noqa: E402
 # Helpers: Image decoding & dataset loading
 # ──────────────────────────────────────────────────────────────────────────────
 
-def decode_data_url_to_pil(url: str, max_side: int = 512):
-    """Decode a data:image/...;base64,... URL or file path into a PIL.Image (RGB),
-    matching UnslothVisionDataCollator's default 512px vision resolution."""
+def decode_data_url_to_pil(url: str):
+    """Decode a data:image/...;base64,... URL or file path into a PIL.Image (RGB)
+    normalized to a canonical (392, 504) 28px-aligned TTRPG page tensor shape so
+    Unsloth's TorchInductor block compiler compiles exactly once with zero shape churn."""
     from PIL import Image
     if url.startswith("data:image/"):
         _, b64 = url.split(",", 1)
@@ -60,8 +61,8 @@ def decode_data_url_to_pil(url: str, max_side: int = 512):
         img = Image.open(io.BytesIO(raw)).convert("RGB")
     else:
         img = Image.open(url).convert("RGB")
-    if max_side and (img.width > max_side or img.height > max_side):
-        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    if img.size != (392, 504):
+        img = img.resize((392, 504), Image.Resampling.LANCZOS)
     return img
 
 
@@ -797,6 +798,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         adapter_dir = round_dir / "adapter"
         model.save_pretrained(str(adapter_dir), safe_serialization=True)
         processor.save_pretrained(str(adapter_dir))
+        print(f"[{round_tag}] Saved trained adapter to {adapter_dir}", flush=True)
+
+        if args.max_eval_samples == 0:
+            print(f"[{round_tag}] --max-eval-samples=0 set; skipping in-process eval so adapter is preserved immediately.", flush=True)
+            return 0
 
         # Evaluate tuned model on VAL
         print(f"[{round_tag}] Evaluating tuned adapter on val ({len(val_records)} samples) …")
