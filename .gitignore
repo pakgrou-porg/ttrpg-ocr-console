@@ -120,6 +120,7 @@ data/datasets/
 runs/**/checkpoints/
 runs/**/curated_train_*.jsonl
 runs/**/oversampled_train_*.jsonl
+runs/**/expanded_train_*.jsonl
 runs/**/adapter/tokenizer.json
 runs/promoted/**/tokenizer.json
 *.safetensors

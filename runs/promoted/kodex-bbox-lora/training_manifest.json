@@ -1,28 +1,28 @@
 {
-  "timestamp_utc": "20261203T185403Z",
-  "experiment_id": "bbox_detection_msi_gemma4_e4b_karpathy_r2_round_1",
+  "timestamp_utc": "20261203T203851Z",
+  "experiment_id": "bbox_detection_msi_gemma4_e4b_karpathy_round_3_svd",
   "stage": "bbox_detection",
   "adapter_name": "kodex-bbox-lora",
   "base_model": "unsloth/gemma-4-E4B-it",
-  "local_adapter_dir": "runs\\bbox_detection\\bbox_detection_msi_gemma4_e4b_karpathy_r2\\round_1\\adapter",
+  "local_adapter_dir": "runs\\bbox_detection\\bbox_detection_msi_gemma4_e4b_karpathy\\round_3_svd\\adapter",
   "pipboy_backup_dir": "/home/karlm/kodex/models/loras/kodex-bbox-lora",
   "safetensors_file": "adapter_model.safetensors",
-  "safetensors_size_bytes": 386731424,
-  "safetensors_sha256": "e1e3a7f3a2d05aec90a361f744d169b8007ecb1b4c6ebd12056b07cb550ab71c",
+  "safetensors_size_bytes": 386731392,
+  "safetensors_sha256": "ee369cfc9bca534100065c2f9aedda81851e58530cf1c6dd93fb56fd5801bcb0",
   "hyperparameters": {
     "lora_rank": 32,
     "lora_alpha": 64,
     "learning_rate": 0.0002,
     "batch_size": 2,
     "grad_accum": 4,
-    "max_steps": 24,
+    "max_steps": 28,
     "epochs": 1.0,
-    "seed": 3410,
+    "seed": 3412,
     "finetune_vision_layers": true,
     "finetune_language_layers": true
   },
-  "train_wall_s": 446.03,
-  "train_loss": 0.9003,
+  "train_wall_s": 430.57,
+  "train_loss": 0.8587,
   "adapter_config": {
     "alora_invocation_tokens": null,
     "alpha_pattern": {},
@@ -64,5 +64,6 @@
     "use_dora": false,
     "use_qalora": false,
     "use_rslora": false
-  }
+  },
+  "merge_method": "Exact Rank-32 QR-SVD (0.55*Round2 + 0.55*Round3_Expanded_SpatialAug, 416 total pages)"
 }
