@@ -237,6 +237,7 @@ def run_endpoint_inference_on_records(
     records: List[Dict[str, Any]],
     max_new_tokens: int = 512,
     api_key: Optional[str] = None,
+    stream_cache_path: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Run baseline inference against an OpenAI-compatible HTTP endpoint (e.g. Asus .56 or Susa .103)."""
     url = endpoint_url.rstrip("/") + "/chat/completions"
@@ -246,8 +247,18 @@ def run_endpoint_inference_on_records(
 
     preds: List[Dict[str, Any]] = []
     latencies_ms: List[float] = []
+    if stream_cache_path and stream_cache_path.is_file():
+        with open(stream_cache_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    cached = json.loads(line)
+                    preds.append(cached)
+                    latencies_ms.append(float(cached.get("metadata", {}).get("latency_ms", 5000.0)))
+        if preds:
+            print(f"  [endpoint-infer] Resuming from {len(preds)}/{len(records)} cached predictions in {stream_cache_path}", flush=True)
 
-    for idx, rec in enumerate(records, 1):
+    for idx in range(len(preds) + 1, len(records) + 1):
+        rec = records[idx - 1]
         t0 = time.perf_counter()
         sys_text, user_text, image_urls = extract_prompt_and_images(rec)
         messages: List[Dict[str, Any]] = []
@@ -271,7 +282,7 @@ def run_endpoint_inference_on_records(
 
         try:
             req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=90) as resp:
+            with urllib.request.urlopen(req, timeout=120) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 decoded = body["choices"][0]["message"]["content"] or ""
         except Exception as exc:
@@ -280,14 +291,18 @@ def run_endpoint_inference_on_records(
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.append(elapsed_ms)
         md = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
-        preds.append({
+        pred_entry = {
             "messages": [
-                *rec.get("messages", [])[:-1],
                 {"role": "assistant", "content": decoded},
             ],
             "metadata": {**md, "latency_ms": round(elapsed_ms, 1)},
-        })
-        if idx % 10 == 0 or idx == len(records):
+        }
+        preds.append(pred_entry)
+        if stream_cache_path:
+            stream_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(stream_cache_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(pred_entry) + "\n")
+        if idx % 2 == 0 or idx == len(records):
             avg_ms = sum(latencies_ms) / len(latencies_ms)
             print(f"  [endpoint-infer] {idx}/{len(records)} complete (avg {avg_ms:.0f} ms/sample)", flush=True)
 
@@ -394,6 +409,30 @@ def score_and_mine_failures(
                     "pred_layout": pr_lt,
                     "gt_columns": gt_col,
                     "pred_columns": pr_col,
+                })
+        elif stage == "bbox_detection":
+            gt_regs = gt_obj.get("regions") if isinstance(gt_obj.get("regions"), list) else []
+            pr_regs = pr_obj.get("regions") if isinstance(pr_obj.get("regions"), list) else []
+            gt_counts = Counter(str(r.get("type", "")).lower().strip() for r in gt_regs if isinstance(r, dict))
+            pr_counts = Counter(str(r.get("type", "")).lower().strip() for r in pr_regs if isinstance(r, dict))
+            for rt, cnt in gt_counts.items():
+                diff = cnt - pr_counts.get(rt, 0)
+                if diff > 0:
+                    flag_fn[rt] += diff
+            for rt, cnt in pr_counts.items():
+                diff = cnt - gt_counts.get(rt, 0)
+                if diff > 0:
+                    flag_fp[rt] += diff
+            rec_comp = per_record_components[len(failed_pages)] if len(failed_pages) < len(per_record_components) else {}
+            if abs(len(gt_regs) - len(pr_regs)) >= 2:
+                failed_pages.append({
+                    "documentId": md.get("documentId"),
+                    "pageId": md.get("pageId"),
+                    "pageNumber": md.get("pageNumber"),
+                    "gt_region_count": len(gt_regs),
+                    "pred_region_count": len(pr_regs),
+                    "gt_types": dict(gt_counts),
+                    "pred_types": dict(pr_counts),
                 })
 
     error_analysis = {
@@ -580,9 +619,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.mode == "baseline" and args.endpoint_url:
         print(f"[baseline:endpoint] Evaluating {args.base_model} @ {args.endpoint_url} on val ({len(val_records)} samples) …")
         val_preds, val_stats = run_endpoint_inference_on_records(
-            args.endpoint_url, args.base_model, val_records, max_new_tokens=args.max_new_tokens
+            args.endpoint_url, args.base_model, val_records, max_new_tokens=args.max_new_tokens,
+            stream_cache_path=exp_dir / "baseline_preds_val.jsonl",
         )
-        write_preds_Without_images(val_preds, exp_dir / "baseline_preds_val.jsonl")
         val_report, val_errors = score_and_mine_failures(args.stage, val_records, val_preds, "val")
         (exp_dir / "baseline_report_val.json").write_text(json.dumps(val_report, indent=2), encoding="utf-8")
         (exp_dir / "baseline_error_analysis_val.json").write_text(json.dumps(val_errors, indent=2), encoding="utf-8")
@@ -625,9 +664,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.mode in ("baseline", "full"):
         print(f"\n=== PHASE 1: ZERO-SHOT BASELINE ({args.base_model}) on val ({len(val_records)} samples) ===")
         val_preds, val_stats = run_unsloth_inference_on_records(
-            model, processor, is_vision, val_records, max_new_tokens=args.max_new_tokens
+            model, processor, is_vision, val_records, max_new_tokens=args.max_new_tokens,
+            stream_cache_path=exp_dir / "baseline_preds_val.jsonl",
         )
-        write_preds_Without_images(val_preds, exp_dir / "baseline_preds_val.jsonl")
         val_report, val_errors = score_and_mine_failures(args.stage, val_records, val_preds, "val")
         (exp_dir / "baseline_report_val.json").write_text(json.dumps(val_report, indent=2), encoding="utf-8")
         (exp_dir / "baseline_error_analysis_val.json").write_text(json.dumps(val_errors, indent=2), encoding="utf-8")
@@ -794,15 +833,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         train_loss = getattr(train_stats, "training_loss", None)
         print(f"[{round_tag}] Training finished in {train_wall_s}s (loss={train_loss})")
 
-        # Save round adapter
+        # Save round adapter + immutable training_manifest.json
         adapter_dir = round_dir / "adapter"
         model.save_pretrained(str(adapter_dir), safe_serialization=True)
         processor.save_pretrained(str(adapter_dir))
-        print(f"[{round_tag}] Saved trained adapter to {adapter_dir}", flush=True)
+        sf_path = adapter_dir / "adapter_model.safetensors"
+        sf_sha256 = hashlib.sha256(sf_path.read_bytes()).hexdigest() if sf_path.is_file() else None
+        sf_bytes = sf_path.stat().st_size if sf_path.is_file() else 0
+        acfg_path = adapter_dir / "adapter_config.json"
+        acfg_obj = json.loads(acfg_path.read_text(encoding="utf-8")) if acfg_path.is_file() else {}
+        manifest_obj = {
+            "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+            "experiment_id": f"{exp_id}_{round_tag}",
+            "stage": args.stage,
+            "adapter_name": cfg.adapter_name,
+            "base_model": args.base_model,
+            "local_adapter_dir": str(adapter_dir),
+            "pipboy_backup_dir": f"/home/karlm/kodex/models/loras/{cfg.adapter_name}",
+            "safetensors_file": "adapter_model.safetensors",
+            "safetensors_size_bytes": sf_bytes,
+            "safetensors_sha256": sf_sha256,
+            "hyperparameters": {
+                "lora_rank": args.lora_rank,
+                "lora_alpha": args.lora_alpha,
+                "learning_rate": round_lr,
+                "batch_size": args.batch_size,
+                "grad_accum": args.grad_accum,
+                "max_steps": args.max_steps,
+                "epochs": args.epochs,
+                "seed": args.seed + round_idx,
+                "finetune_vision_layers": cfg.finetune_vision_layers,
+                "finetune_language_layers": cfg.finetune_language_layers,
+            },
+            "train_wall_s": train_wall_s,
+            "train_loss": round(float(train_loss), 4) if train_loss is not None else None,
+            "adapter_config": acfg_obj,
+        }
+        (adapter_dir / "training_manifest.json").write_text(json.dumps(manifest_obj, indent=2), encoding="utf-8")
+        print(f"[{round_tag}] Saved trained adapter + manifest (sha256={str(sf_sha256)[:16]}...) to {adapter_dir}", flush=True)
 
         if args.max_eval_samples == 0:
             print(f"[{round_tag}] --max-eval-samples=0 set; skipping in-process eval so adapter is preserved immediately.", flush=True)
-            return 0
+            os._exit(0)
 
         # Evaluate tuned model on VAL
         print(f"[{round_tag}] Evaluating tuned adapter on val ({len(val_records)} samples) …")

@@ -178,11 +178,42 @@ def extract_json_object(text: Any) -> Optional[Dict[str, Any]]:
                     except json.JSONDecodeError:
                         return None
                 return obj if isinstance(obj, dict) else None
-    # Unbalanced braces: last-ditch attempt on the remainder.
+    # Unbalanced braces: last-ditch attempt on the remainder, including truncated array recovery.
+    rem = s[start:]
     try:
-        obj = json.loads(_strip_trailing_commas(s[start:]))
+        obj = json.loads(_strip_trailing_commas(rem))
         return obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
+        # Salvage truncated {"regions": [ {...}, {...}, {"seq... by truncating after last depth==1 '}'
+        last_item_end = -1
+        d = 0
+        ins = False
+        es = False
+        for idx_c, ch in enumerate(rem):
+            if ins:
+                if es:
+                    es = False
+                elif ch == "\\":
+                    es = True
+                elif ch == '"':
+                    ins = False
+                continue
+            if ch == '"':
+                ins = True
+            elif ch == "{":
+                d += 1
+            elif ch == "}":
+                d -= 1
+                if d == 1:
+                    last_item_end = idx_c
+        if last_item_end > 0:
+            for suffix in ("]}", "]}}"):
+                try:
+                    salvaged = json.loads(_strip_trailing_commas(rem[:last_item_end + 1] + suffix))
+                    if isinstance(salvaged, dict):
+                        return salvaged
+                except json.JSONDecodeError:
+                    pass
         return None
 
 

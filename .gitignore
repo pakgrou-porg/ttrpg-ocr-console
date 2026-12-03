@@ -115,12 +115,13 @@ temp/
 # Manus version file (auto-generated, not part of source)
 client/public/__manus__/version.json
 
-# Large dataset exports and LoRA weight binaries (keep reports, ledger & leaderboard in git)
+# Large dataset exports and LoRA weight binaries (keep reports, configs, manifests, ledger & leaderboard in git)
 data/datasets/
-runs/**/adapter/
 runs/**/checkpoints/
 runs/**/curated_train_*.jsonl
 runs/**/oversampled_train_*.jsonl
-runs/promoted/
+runs/**/adapter/tokenizer.json
+runs/promoted/**/tokenizer.json
 *.safetensors
 *.gguf
+*.bin

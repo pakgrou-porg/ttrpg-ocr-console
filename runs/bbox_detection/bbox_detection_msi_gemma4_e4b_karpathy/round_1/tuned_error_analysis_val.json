@@ -1,0 +1,103 @@
+{
+  "stage": "bbox_detection",
+  "split": "val",
+  "top_confusions": [],
+  "flag_false_negatives": {
+    "header": 1,
+    "subheading": 11,
+    "page_number": 4,
+    "heading": 10,
+    "table": 15,
+    "list": 5,
+    "graphic": 6,
+    "footer": 2,
+    "callout": 1,
+    "paragraph": 12
+  },
+  "flag_false_positives": {
+    "heading": 6,
+    "table": 1,
+    "paragraph": 47,
+    "illustration": 2,
+    "page_number": 1,
+    "graphic": 1
+  },
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5973,
+      "pageNumber": 117,
+      "gt_region_count": 27,
+      "pred_region_count": 15,
+      "gt_types": {
+        "heading": 7,
+        "paragraph": 10,
+        "table": 6,
+        "subheading": 3,
+        "page_number": 1
+      },
+      "pred_types": {
+        "paragraph": 15
+      }
+    },
+    {
+      "documentId": 345,
+      "pageId": 6194,
+      "pageNumber": 98,
+      "gt_region_count": 17,
+      "pred_region_count": 15,
+      "gt_types": {
+        "heading": 2,
+        "subheading": 3,
+        "graphic": 3,
+        "table": 4,
+        "paragraph": 4,
+        "page_number": 1
+      },
+      "pred_types": {
+        "heading": 2,
+        "paragraph": 13
+      }
+    },
+    {
+      "documentId": 381,
+      "pageId": 7002,
+      "pageNumber": 328,
+      "gt_region_count": 4,
+      "pred_region_count": 16,
+      "gt_types": {
+        "heading": 1,
+        "paragraph": 2,
+        "page_number": 1
+      },
+      "pred_types": {
+        "paragraph": 16
+      }
+    },
+    {
+      "documentId": 394,
+      "pageId": 7708,
+      "pageNumber": 14,
+      "gt_region_count": 14,
+      "pred_region_count": 6,
+      "gt_types": {
+        "paragraph": 14
+      },
+      "pred_types": {
+        "heading": 1,
+        "paragraph": 4,
+        "page_number": 1
+      }
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [],
+    "oversample_missing_flags": [
+      "table",
+      "paragraph",
+      "subheading"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in [] or positive flags in ['table', 'paragraph', 'subheading'] by 2x in the next QLoRA round."
+  }
+}

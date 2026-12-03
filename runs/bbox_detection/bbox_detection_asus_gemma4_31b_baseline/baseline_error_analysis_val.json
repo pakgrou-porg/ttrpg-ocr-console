@@ -1,0 +1,181 @@
+{
+  "stage": "bbox_detection",
+  "split": "val",
+  "top_confusions": [],
+  "flag_false_negatives": {
+    "header": 1,
+    "heading": 12,
+    "table": 12,
+    "paragraph": 20,
+    "subheading": 11,
+    "page_number": 8,
+    "list": 1,
+    "graphic": 7,
+    "footer": 1,
+    "callout": 1
+  },
+  "flag_false_positives": {
+    "header": 6,
+    "subheading": 2,
+    "paragraph": 32,
+    "heading": 9,
+    "stat_block": 4,
+    "illustration": 3,
+    "list": 1,
+    "page_number": 2,
+    "graphic": 1,
+    "footer": 1
+  },
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5736,
+      "pageNumber": 10,
+      "gt_region_count": 9,
+      "pred_region_count": 0,
+      "gt_types": {
+        "header": 1,
+        "heading": 1,
+        "table": 2,
+        "paragraph": 3,
+        "subheading": 1,
+        "page_number": 1
+      },
+      "pred_types": {}
+    },
+    {
+      "documentId": 343,
+      "pageId": 5973,
+      "pageNumber": 117,
+      "gt_region_count": 27,
+      "pred_region_count": 0,
+      "gt_types": {
+        "heading": 7,
+        "paragraph": 10,
+        "table": 6,
+        "subheading": 3,
+        "page_number": 1
+      },
+      "pred_types": {}
+    },
+    {
+      "documentId": 344,
+      "pageId": 6080,
+      "pageNumber": 224,
+      "gt_region_count": 13,
+      "pred_region_count": 15,
+      "gt_types": {
+        "heading": 3,
+        "paragraph": 2,
+        "table": 7,
+        "page_number": 1
+      },
+      "pred_types": {
+        "header": 1,
+        "paragraph": 2,
+        "heading": 6,
+        "table": 6
+      }
+    },
+    {
+      "documentId": 345,
+      "pageId": 6194,
+      "pageNumber": 98,
+      "gt_region_count": 17,
+      "pred_region_count": 20,
+      "gt_types": {
+        "heading": 2,
+        "subheading": 3,
+        "graphic": 3,
+        "table": 4,
+        "paragraph": 4,
+        "page_number": 1
+      },
+      "pred_types": {
+        "header": 2,
+        "heading": 3,
+        "stat_block": 2,
+        "paragraph": 11,
+        "table": 2
+      }
+    },
+    {
+      "documentId": 381,
+      "pageId": 6776,
+      "pageNumber": 102,
+      "gt_region_count": 6,
+      "pred_region_count": 11,
+      "gt_types": {
+        "heading": 1,
+        "graphic": 1,
+        "table": 1,
+        "paragraph": 2,
+        "page_number": 1
+      },
+      "pred_types": {
+        "header": 1,
+        "table": 1,
+        "paragraph": 8,
+        "illustration": 1
+      }
+    },
+    {
+      "documentId": 381,
+      "pageId": 6887,
+      "pageNumber": 213,
+      "gt_region_count": 6,
+      "pred_region_count": 11,
+      "gt_types": {
+        "heading": 1,
+        "graphic": 1,
+        "table": 1,
+        "paragraph": 2,
+        "page_number": 1
+      },
+      "pred_types": {
+        "heading": 1,
+        "table": 1,
+        "illustration": 1,
+        "paragraph": 7,
+        "page_number": 1
+      }
+    },
+    {
+      "pageId": 7002,
+      "documentId": 381,
+      "pageNumber": 328,
+      "reason": "unparseable_json",
+      "raw_excerpt": "```json\n{\"regions\":[{\"sequence\":1,\"type\":\"header\",\"label\":\"Sphinx\",\"bbox\":{\"x\":825,\"y\":21,\"w\":100,\"h\":25},\"confidence\":95},{\"sequence\":2,\"type\":\"paragraph\",\"label\":\"paragraph\",\"bbox\":{\"x\":65,\"y\":75,\"w"
+    },
+    {
+      "documentId": 393,
+      "pageId": 7638,
+      "pageNumber": 12,
+      "gt_region_count": 11,
+      "pred_region_count": 19,
+      "gt_types": {
+        "graphic": 1,
+        "paragraph": 5,
+        "subheading": 3,
+        "callout": 1,
+        "page_number": 1
+      },
+      "pred_types": {
+        "paragraph": 14,
+        "heading": 3,
+        "list": 1,
+        "stat_block": 1
+      }
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [],
+    "oversample_missing_flags": [
+      "paragraph",
+      "heading",
+      "table"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in [] or positive flags in ['paragraph', 'heading', 'table'] by 2x in the next QLoRA round."
+  }
+}
