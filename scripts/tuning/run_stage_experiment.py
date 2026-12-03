@@ -191,12 +191,14 @@ def run_unsloth_inference_on_records(
                 ).to(device)
 
             with torch.inference_mode():
-                gen_out = model.generate(
-                    **inputs,
+                gen_kwargs: Dict[str, Any] = dict(
                     max_new_tokens=max_new_tokens,
                     do_sample=False,
                     use_cache=True,
                 )
+                if max_new_tokens >= 400:
+                    gen_kwargs["repetition_penalty"] = 1.05
+                gen_out = model.generate(**inputs, **gen_kwargs)
             in_len = inputs["input_ids"].shape[1]
             new_tokens = gen_out[0][in_len:]
             decoded = processor_or_tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
