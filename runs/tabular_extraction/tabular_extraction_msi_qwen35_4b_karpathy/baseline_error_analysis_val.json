@@ -1,0 +1,161 @@
+{
+  "stage": "tabular_extraction",
+  "split": "val",
+  "top_confusions": [
+    [
+      "stat_block -> spell_list",
+      2
+    ],
+    [
+      "other -> ability_score",
+      1
+    ],
+    [
+      "other -> equipment",
+      1
+    ],
+    [
+      "stat_block -> other",
+      1
+    ]
+  ],
+  "flag_false_negatives": {
+    "row_mismatch_other": 3,
+    "row_mismatch_stat_block": 9
+  },
+  "flag_false_positives": {},
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5748,
+      "pageNumber": 12,
+      "regionSequence": 3,
+      "gt_table_type": "other",
+      "pred_table_type": "ability_score",
+      "gt_rows": 0,
+      "pred_rows": 14
+    },
+    {
+      "documentId": 344,
+      "pageId": 5994,
+      "pageNumber": 138,
+      "regionSequence": 4,
+      "gt_table_type": "other",
+      "pred_table_type": "equipment",
+      "gt_rows": 0,
+      "pred_rows": 11
+    },
+    {
+      "documentId": 344,
+      "pageId": 6090,
+      "pageNumber": 234,
+      "regionSequence": 2,
+      "gt_table_type": "other",
+      "pred_table_type": "other",
+      "gt_rows": 0,
+      "pred_rows": 21
+    },
+    {
+      "documentId": 343,
+      "pageId": 5932,
+      "pageNumber": 96,
+      "regionSequence": 13,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "spell_list",
+      "gt_rows": 7,
+      "pred_rows": 1
+    },
+    {
+      "documentId": 343,
+      "pageId": 5932,
+      "pageNumber": 96,
+      "regionSequence": 27,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "spell_list",
+      "gt_rows": 7,
+      "pred_rows": 1
+    },
+    {
+      "documentId": 344,
+      "pageId": 6014,
+      "pageNumber": 158,
+      "regionSequence": 5,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "other",
+      "gt_rows": 6,
+      "pred_rows": 3
+    },
+    {
+      "documentId": 345,
+      "pageId": 6120,
+      "pageNumber": 24,
+      "regionSequence": 5,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 17,
+      "pred_rows": 1
+    },
+    {
+      "documentId": 345,
+      "pageId": 6173,
+      "pageNumber": 77,
+      "regionSequence": 4,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 17,
+      "pred_rows": 1
+    },
+    {
+      "documentId": 345,
+      "pageId": 6184,
+      "pageNumber": 88,
+      "regionSequence": 12,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 17,
+      "pred_rows": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6867,
+      "pageNumber": 193,
+      "regionSequence": 3,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 21,
+      "pred_rows": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 6951,
+      "pageNumber": 277,
+      "regionSequence": 3,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 21,
+      "pred_rows": 1
+    },
+    {
+      "documentId": 381,
+      "pageId": 7012,
+      "pageNumber": 338,
+      "regionSequence": 3,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 21,
+      "pred_rows": 1
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [
+      "stat_block",
+      "other"
+    ],
+    "oversample_missing_flags": [
+      "row_mismatch_stat_block",
+      "row_mismatch_other"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in ['stat_block', 'other'] or positive flags in ['row_mismatch_stat_block', 'row_mismatch_other'] by 2x in the next QLoRA round."
+  }
+}

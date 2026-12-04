@@ -1,0 +1,55 @@
+{
+  "stage": "tabular_extraction",
+  "split": "test",
+  "top_confusions": [
+    [
+      "other -> stat_block",
+      1
+    ]
+  ],
+  "flag_false_negatives": {
+    "row_mismatch_other": 1,
+    "row_mismatch_stat_block": 1
+  },
+  "flag_false_positives": {},
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5974,
+      "pageNumber": 118,
+      "regionSequence": 11,
+      "gt_table_type": "other",
+      "pred_table_type": "stat_block",
+      "gt_rows": 6,
+      "pred_rows": 43
+    },
+    {
+      "pageId": 5872,
+      "documentId": 344,
+      "pageNumber": 76,
+      "reason": "unparseable_json",
+      "raw_excerpt": "{\"table_type\": \"stat_block\", \"title\": \"II. ATTACK MATRIX FOR MONSTERS (Including Goblins, Hobgoblins, Kobolds, and Orcs)\", \"column_headers\": [\"Attribute\", \"Value\"], \"rows\": [[\"Opponent Armor Class\", \""
+    },
+    {
+      "documentId": 345,
+      "pageId": 6185,
+      "pageNumber": 89,
+      "regionSequence": 12,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 16,
+      "pred_rows": 17
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [
+      "other"
+    ],
+    "oversample_missing_flags": [
+      "row_mismatch_other",
+      "row_mismatch_stat_block"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in ['other'] or positive flags in ['row_mismatch_other', 'row_mismatch_stat_block'] by 2x in the next QLoRA round."
+  }
+}

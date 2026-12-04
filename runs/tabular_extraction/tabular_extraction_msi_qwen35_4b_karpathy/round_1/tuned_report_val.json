@@ -1,0 +1,14 @@
+{
+  "records": 12,
+  "components": {
+    "header_exact_match": 0.833333,
+    "cell_token_f1": 0.736781,
+    "row_count_accuracy": 0.75
+  },
+  "weights": {
+    "header_exact_match": 0.3,
+    "cell_token_f1": 0.5,
+    "row_count_accuracy": 0.2
+  },
+  "composite": 0.768391
+}

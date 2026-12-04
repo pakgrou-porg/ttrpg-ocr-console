@@ -1,0 +1,87 @@
+{
+  "stage": "tabular_extraction",
+  "split": "val",
+  "top_confusions": [
+    [
+      "other -> ability_score",
+      1
+    ],
+    [
+      "stat_block -> spell_list",
+      1
+    ],
+    [
+      "stat_block -> random_table",
+      1
+    ]
+  ],
+  "flag_false_negatives": {
+    "row_mismatch_other": 3,
+    "row_mismatch_stat_block": 2
+  },
+  "flag_false_positives": {},
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5748,
+      "pageNumber": 12,
+      "regionSequence": 3,
+      "gt_table_type": "other",
+      "pred_table_type": "ability_score",
+      "gt_rows": 0,
+      "pred_rows": 16
+    },
+    {
+      "documentId": 344,
+      "pageId": 5994,
+      "pageNumber": 138,
+      "regionSequence": 4,
+      "gt_table_type": "other",
+      "pred_table_type": "other",
+      "gt_rows": 0,
+      "pred_rows": 11
+    },
+    {
+      "documentId": 344,
+      "pageId": 6090,
+      "pageNumber": 234,
+      "regionSequence": 2,
+      "gt_table_type": "other",
+      "pred_table_type": "other",
+      "gt_rows": 0,
+      "pred_rows": 45
+    },
+    {
+      "documentId": 344,
+      "pageId": 6014,
+      "pageNumber": 158,
+      "regionSequence": 5,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "random_table",
+      "gt_rows": 6,
+      "pred_rows": 3
+    },
+    {
+      "documentId": 381,
+      "pageId": 7012,
+      "pageNumber": 338,
+      "regionSequence": 3,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 21,
+      "pred_rows": 16
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [
+      "other",
+      "stat_block"
+    ],
+    "oversample_missing_flags": [
+      "row_mismatch_other",
+      "row_mismatch_stat_block"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in ['other', 'stat_block'] or positive flags in ['row_mismatch_other', 'row_mismatch_stat_block'] by 2x in the next QLoRA round."
+  }
+}

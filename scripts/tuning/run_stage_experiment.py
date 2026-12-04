@@ -570,6 +570,25 @@ def score_and_mine_failures(
                     "gt_types": dict(gt_counts),
                     "pred_types": dict(pr_counts),
                 })
+        elif stage == "tabular_extraction":
+            gt_tt = str(gt_obj.get("table_type", "")).lower().strip()
+            pr_tt = str(pr_obj.get("table_type", "")).lower().strip()
+            if gt_tt != pr_tt:
+                confusion[f"{gt_tt} -> {pr_tt}"] += 1
+            gt_rows = gt_obj.get("rows") if isinstance(gt_obj.get("rows"), list) else []
+            pr_rows = pr_obj.get("rows") if isinstance(pr_obj.get("rows"), list) else []
+            if len(gt_rows) != len(pr_rows):
+                flag_fn[f"row_mismatch_{gt_tt}"] += 1
+                failed_pages.append({
+                    "documentId": md.get("documentId"),
+                    "pageId": md.get("pageId"),
+                    "pageNumber": md.get("pageNumber"),
+                    "regionSequence": md.get("regionSequence"),
+                    "gt_table_type": gt_tt,
+                    "pred_table_type": pr_tt,
+                    "gt_rows": len(gt_rows),
+                    "pred_rows": len(pr_rows),
+                })
 
     error_analysis = {
         "stage": stage,

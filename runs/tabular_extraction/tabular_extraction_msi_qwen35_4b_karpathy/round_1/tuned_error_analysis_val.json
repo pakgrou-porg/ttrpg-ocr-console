@@ -1,0 +1,58 @@
+{
+  "stage": "tabular_extraction",
+  "split": "val",
+  "top_confusions": [
+    [
+      "other -> stat_block",
+      2
+    ]
+  ],
+  "flag_false_negatives": {
+    "row_mismatch_other": 2,
+    "row_mismatch_stat_block": 1
+  },
+  "flag_false_positives": {},
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5748,
+      "pageNumber": 12,
+      "regionSequence": 3,
+      "gt_table_type": "other",
+      "pred_table_type": "stat_block",
+      "gt_rows": 0,
+      "pred_rows": 36
+    },
+    {
+      "documentId": 344,
+      "pageId": 5994,
+      "pageNumber": 138,
+      "regionSequence": 4,
+      "gt_table_type": "other",
+      "pred_table_type": "stat_block",
+      "gt_rows": 0,
+      "pred_rows": 11
+    },
+    {
+      "documentId": 344,
+      "pageId": 6014,
+      "pageNumber": 158,
+      "regionSequence": 5,
+      "gt_table_type": "stat_block",
+      "pred_table_type": "stat_block",
+      "gt_rows": 6,
+      "pred_rows": 3
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [
+      "other"
+    ],
+    "oversample_missing_flags": [
+      "row_mismatch_other",
+      "row_mismatch_stat_block"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in ['other'] or positive flags in ['row_mismatch_other', 'row_mismatch_stat_block'] by 2x in the next QLoRA round."
+  }
+}
