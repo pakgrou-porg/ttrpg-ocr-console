@@ -313,20 +313,30 @@ def as_bool(v: Any) -> bool:
     return bool(v)
 
 
-def bbox_of(region: Any) -> Optional[Tuple[float, float, float, float]]:
+def bbox_of(region: Any, scale: float = 1.0) -> Optional[Tuple[float, float, float, float]]:
     if not isinstance(region, dict):
         return None
     b = region.get("bbox")
+    is_xyxy = False
     if isinstance(b, dict):
-        vals = [as_float(b.get(k)) for k in ("x", "y", "w", "h")]
+        if "x1" in b and "y1" in b and "x2" in b and "y2" in b:
+            vals = [as_float(b.get(k)) for k in ("x1", "y1", "x2", "y2")]
+            is_xyxy = True
+        elif "xmin" in b and "ymin" in b and "xmax" in b and "ymax" in b:
+            vals = [as_float(b.get(k)) for k in ("xmin", "ymin", "xmax", "ymax")]
+            is_xyxy = True
+        else:
+            vals = [as_float(b.get(k)) for k in ("x", "y", "w", "h")]
     elif isinstance(b, (list, tuple)) and len(b) == 4:
         vals = [as_float(v) for v in b]
     else:
         return None
     if any(v is None for v in vals):
         return None
-    x, y, w, h = vals  # type: ignore[misc]
-    return (x, y, max(w, 0.0), max(h, 0.0))
+    v0, v1, v2, v3 = (float(v) * scale for v in vals)  # type: ignore[misc]
+    if is_xyxy:
+        return (v0, v1, max(v2 - v0, 0.0), max(v3 - v1, 0.0))
+    return (v0, v1, max(v2, 0.0), max(v3, 0.0))
 
 
 def iou_pct(a: Tuple[float, float, float, float],
@@ -493,8 +503,12 @@ def score_bbox_detection(pred: Dict[str, Any], gt: Dict[str, Any],
         t = norm_ws(r.get("type"))
         return t if t in REGION_TYPES else "unknown"
 
+    # Detect if predicted bboxes are in 0..1000 scale (e.g. untuned Gemma4/QwenVL) vs 0..100 (%)
+    max_pr_coord = max((max(bbox_of(p) or (0.0,)) for p in pr_regions), default=0.0)
+    pr_scale = 0.1 if max_pr_coord > 108.0 else (100.0 if 0.0 < max_pr_coord <= 1.05 else 1.0)
+
     # Score matrix of IoUs.
-    scores = [[iou_pct(bbox_of(g), bbox_of(p)) for p in pr_regions] for g in gt_regions]
+    scores = [[iou_pct(bbox_of(g), bbox_of(p, scale=pr_scale)) for p in pr_regions] for g in gt_regions]
     if match == "greedy":
         pairs = greedy_max_pairs(scores)
     else:

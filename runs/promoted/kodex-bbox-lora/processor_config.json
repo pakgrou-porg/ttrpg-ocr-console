@@ -1,75 +1,63 @@
 {
-  "audio_ms_per_token": 40,
-  "audio_seq_length": 750,
-  "feature_extractor": {
-    "dither": 0.0,
-    "feature_extractor_type": "Gemma4AudioFeatureExtractor",
-    "feature_size": 128,
-    "fft_length": 512,
-    "fft_overdrive": false,
-    "frame_length": 320,
-    "hop_length": 160,
-    "input_scale_factor": 1.0,
-    "max_frequency": 8000.0,
-    "mel_floor": 0.001,
-    "min_frequency": 0.0,
-    "padding_side": "right",
-    "padding_value": 0.0,
-    "per_bin_mean": null,
-    "per_bin_stddev": null,
-    "preemphasis": 0.0,
-    "preemphasis_htk_flavor": true,
-    "return_attention_mask": true,
-    "sampling_rate": 16000
-  },
   "image_processor": {
+    "data_format": "channels_first",
     "do_convert_rgb": true,
-    "do_normalize": false,
+    "do_normalize": true,
     "do_rescale": true,
     "do_resize": true,
     "image_mean": [
-      0.0,
-      0.0,
-      0.0
+      0.5,
+      0.5,
+      0.5
     ],
-    "image_processor_type": "Gemma4ImageProcessor",
-    "image_seq_length": 280,
+    "image_processor_type": "Qwen2VLImageProcessor",
     "image_std": [
-      1.0,
-      1.0,
-      1.0
+      0.5,
+      0.5,
+      0.5
     ],
-    "max_soft_tokens": 280,
+    "merge_size": 2,
     "patch_size": 16,
-    "pooling_kernel_size": 3,
     "resample": 3,
-    "rescale_factor": 0.00392156862745098
+    "rescale_factor": 0.00392156862745098,
+    "size": {
+      "longest_edge": 16777216,
+      "shortest_edge": 65536
+    },
+    "temporal_patch_size": 2
   },
-  "image_seq_length": 280,
-  "processor_class": "Gemma4Processor",
+  "processor_class": "Qwen3VLProcessor",
   "video_processor": {
+    "data_format": "channels_first",
+    "default_to_square": true,
     "do_convert_rgb": true,
     "do_normalize": true,
     "do_rescale": true,
     "do_resize": true,
     "do_sample_frames": true,
+    "fps": 2,
     "image_mean": [
-      0.0,
-      0.0,
-      0.0
+      0.5,
+      0.5,
+      0.5
     ],
     "image_std": [
-      1.0,
-      1.0,
-      1.0
+      0.5,
+      0.5,
+      0.5
     ],
-    "max_soft_tokens": 70,
-    "num_frames": 32,
+    "max_frames": 768,
+    "merge_size": 2,
+    "min_frames": 4,
     "patch_size": 16,
-    "pooling_kernel_size": 3,
     "resample": 3,
     "rescale_factor": 0.00392156862745098,
     "return_metadata": false,
-    "video_processor_type": "Gemma4VideoProcessor"
+    "size": {
+      "longest_edge": 25165824,
+      "shortest_edge": 4096
+    },
+    "temporal_patch_size": 2,
+    "video_processor_type": "Qwen3VLVideoProcessor"
   }
 }

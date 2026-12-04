@@ -1,0 +1,158 @@
+{
+  "stage": "bbox_detection",
+  "split": "val",
+  "top_confusions": [],
+  "flag_false_negatives": {
+    "header": 1,
+    "heading": 14,
+    "paragraph": 6,
+    "table": 14,
+    "list": 5,
+    "page_number": 2,
+    "subheading": 2,
+    "graphic": 4,
+    "footer": 2,
+    "callout": 1
+  },
+  "flag_false_positives": {
+    "paragraph": 18,
+    "table": 3,
+    "subheading": 8,
+    "illustration": 2
+  },
+  "sample_failures": [
+    {
+      "documentId": 343,
+      "pageId": 5736,
+      "pageNumber": 10,
+      "gt_region_count": 9,
+      "pred_region_count": 13,
+      "gt_types": {
+        "header": 1,
+        "heading": 1,
+        "table": 2,
+        "paragraph": 3,
+        "subheading": 1,
+        "page_number": 1
+      },
+      "pred_types": {
+        "heading": 1,
+        "paragraph": 4,
+        "table": 4,
+        "subheading": 3,
+        "page_number": 1
+      }
+    },
+    {
+      "documentId": 343,
+      "pageId": 5973,
+      "pageNumber": 117,
+      "gt_region_count": 27,
+      "pred_region_count": 13,
+      "gt_types": {
+        "heading": 7,
+        "paragraph": 10,
+        "table": 6,
+        "subheading": 3,
+        "page_number": 1
+      },
+      "pred_types": {
+        "paragraph": 6,
+        "table": 1,
+        "subheading": 5,
+        "page_number": 1
+      }
+    },
+    {
+      "documentId": 344,
+      "pageId": 5922,
+      "pageNumber": 106,
+      "gt_region_count": 11,
+      "pred_region_count": 14,
+      "gt_types": {
+        "heading": 3,
+        "list": 5,
+        "table": 1,
+        "paragraph": 1,
+        "page_number": 1
+      },
+      "pred_types": {
+        "paragraph": 13,
+        "subheading": 1
+      }
+    },
+    {
+      "documentId": 344,
+      "pageId": 6080,
+      "pageNumber": 224,
+      "gt_region_count": 13,
+      "pred_region_count": 8,
+      "gt_types": {
+        "heading": 3,
+        "paragraph": 2,
+        "table": 7,
+        "page_number": 1
+      },
+      "pred_types": {
+        "heading": 1,
+        "paragraph": 3,
+        "table": 1,
+        "subheading": 2,
+        "page_number": 1
+      }
+    },
+    {
+      "documentId": 345,
+      "pageId": 6194,
+      "pageNumber": 98,
+      "gt_region_count": 17,
+      "pred_region_count": 11,
+      "gt_types": {
+        "heading": 2,
+        "subheading": 3,
+        "graphic": 3,
+        "table": 4,
+        "paragraph": 4,
+        "page_number": 1
+      },
+      "pred_types": {
+        "heading": 1,
+        "paragraph": 3,
+        "table": 2,
+        "illustration": 2,
+        "subheading": 2,
+        "page_number": 1
+      }
+    },
+    {
+      "documentId": 393,
+      "pageId": 7638,
+      "pageNumber": 12,
+      "gt_region_count": 11,
+      "pred_region_count": 8,
+      "gt_types": {
+        "graphic": 1,
+        "paragraph": 5,
+        "subheading": 3,
+        "callout": 1,
+        "page_number": 1
+      },
+      "pred_types": {
+        "graphic": 1,
+        "paragraph": 4,
+        "subheading": 2,
+        "page_number": 1
+      }
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [],
+    "oversample_missing_flags": [
+      "heading",
+      "table",
+      "paragraph"
+    ],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in [] or positive flags in ['heading', 'table', 'paragraph'] by 2x in the next QLoRA round."
+  }
+}

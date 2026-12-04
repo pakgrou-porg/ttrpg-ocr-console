@@ -44,16 +44,25 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evaluate_stage as ev  # noqa: E402
 import train_stage_lora as tsl  # noqa: E402
+import cv_bbox_proposals as cvp  # noqa: E402
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Helpers: Image decoding & dataset loading
+# Helpers: Image decoding, BBox [x1,y1,x2,y2] <-> {x,y,w,h} conversion & loading
 # ──────────────────────────────────────────────────────────────────────────────
 
-def decode_data_url_to_pil(url: str):
+STAGE_TARGET_IMAGE_SIZES: Dict[str, Tuple[int, int]] = {
+    "layout_analysis": (392, 504),
+    "bbox_detection": (504, 672),
+    "ocr_extraction": (504, 672),
+    "tabular_extraction": (504, 504),
+}
+
+
+def decode_data_url_to_pil(url: str, target_size: Tuple[int, int] = (392, 504)):
     """Decode a data:image/...;base64,... URL or file path into a PIL.Image (RGB)
-    normalized to a canonical (392, 504) 28px-aligned TTRPG page tensor shape so
-    Unsloth's TorchInductor block compiler compiles exactly once with zero shape churn."""
+    normalized to a canonical 28px-aligned tensor shape `target_size` so Unsloth's
+    TorchInductor block compiler compiles once with zero dynamic-shape churn."""
     from PIL import Image
     if url.startswith("data:image/"):
         _, b64 = url.split(",", 1)
@@ -61,9 +70,114 @@ def decode_data_url_to_pil(url: str):
         img = Image.open(io.BytesIO(raw)).convert("RGB")
     else:
         img = Image.open(url).convert("RGB")
-    if img.size != (392, 504):
-        img = img.resize((392, 504), Image.Resampling.LANCZOS)
+    if target_size and img.size != target_size:
+        img = img.resize(target_size, Image.Resampling.LANCZOS)
     return img
+
+
+def convert_target_xywh_to_xyxy(assistant_json_str: str) -> str:
+    """Convert canonical `{x, y, w, h}` bboxes in a ground-truth assistant JSON string
+    into `[x1, y1, x2, y2]` corner arrays for VLM training."""
+    try:
+        obj = json.loads(assistant_json_str)
+        if not isinstance(obj, dict) or not isinstance(obj.get("regions"), list):
+            return assistant_json_str
+        out_regs = []
+        for r in obj["regions"]:
+            b = r.get("bbox") or {}
+            if isinstance(b, dict):
+                x1 = round(float(b.get("x", 0.0)), 1)
+                y1 = round(float(b.get("y", 0.0)), 1)
+                x2 = round(min(100.0, x1 + float(b.get("w", 0.0))), 1)
+                y2 = round(min(100.0, y1 + float(b.get("h", 0.0))), 1)
+                out_regs.append({**r, "bbox": [x1, y1, x2, y2]})
+            else:
+                out_regs.append(r)
+        return json.dumps({"regions": out_regs}, separators=(",", ":"))
+    except Exception:
+        return assistant_json_str
+
+
+def convert_pred_to_canonical_xywh(
+    decoded_str: str,
+    pil_img: Optional[Any] = None,
+    snap_to_ink: bool = True,
+) -> str:
+    """Convert a model's predicted bbox JSON (whether `[x1, y1, x2, y2]`, `{x1, y1, x2, y2}`,
+    or `{x, y, w, h}`, and whether in `0..100` or `0..1000` scale) back into canonical
+    `{x, y, w, h}` 0..100 percentage coordinates, optionally snapping edges to foreground ink."""
+    obj = ev.extract_json_object(decoded_str)
+    if not isinstance(obj, dict) or not isinstance(obj.get("regions"), list):
+        return decoded_str
+
+    raw_regs = obj["regions"]
+    # Detect if coordinates are in 0..1000 scale instead of 0..100
+    max_val = 0.0
+    for r in raw_regs:
+        if not isinstance(r, dict):
+            continue
+        b = r.get("bbox")
+        if isinstance(b, (list, tuple)):
+            for v in b:
+                if isinstance(v, (int, float)):
+                    max_val = max(max_val, float(v))
+        elif isinstance(b, dict):
+            for v in b.values():
+                if isinstance(v, (int, float)):
+                    max_val = max(max_val, float(v))
+    scale = 0.1 if max_val > 108.0 else 1.0
+
+    norm_regs: List[Dict[str, Any]] = []
+    for idx, r in enumerate(raw_regs, 1):
+        if not isinstance(r, dict):
+            continue
+        b = r.get("bbox")
+        x, y, w, h = 0.0, 0.0, 0.0, 0.0
+        if isinstance(b, (list, tuple)) and len(b) == 4:
+            try:
+                v0, v1, v2, v3 = [float(v) * scale for v in b]
+                # [x1, y1, x2, y2] if v2 > v0 and v3 > v1
+                if v2 > v0 and v3 > v1:
+                    x, y, w, h = v0, v1, v2 - v0, v3 - v1
+                else:
+                    x, y, w, h = v0, v1, v2, v3
+            except Exception:
+                continue
+        elif isinstance(b, dict):
+            try:
+                if "x1" in b and "x2" in b:
+                    x1 = float(b.get("x1", 0.0)) * scale
+                    y1 = float(b.get("y1", 0.0)) * scale
+                    x2 = float(b.get("x2", 0.0)) * scale
+                    y2 = float(b.get("y2", 0.0)) * scale
+                    x, y, w, h = x1, y1, max(0.5, x2 - x1), max(0.5, y2 - y1)
+                else:
+                    x = float(b.get("x", 0.0)) * scale
+                    y = float(b.get("y", 0.0)) * scale
+                    w = float(b.get("w", 0.0)) * scale
+                    h = float(b.get("h", 0.0)) * scale
+            except Exception:
+                continue
+        else:
+            continue
+
+        x = round(max(0.0, min(99.0, x)), 1)
+        y = round(max(0.0, min(99.0, y)), 1)
+        w = round(max(0.5, min(100.0 - x, w)), 1)
+        h = round(max(0.5, min(100.0 - y, h)), 1)
+        rtype = str(r.get("type") or r.get("region_type") or "paragraph").lower().strip()
+        norm_regs.append({
+            "sequence": int(r.get("sequence") or idx),
+            "type": rtype,
+            "label": str(r.get("label") or rtype)[:60],
+            "bbox": {"x": x, "y": y, "w": w, "h": h},
+            "confidence": int(r.get("confidence") or 95),
+        })
+
+    if snap_to_ink and pil_img is not None and norm_regs:
+        norm_regs = cvp.snap_regions_to_ink(pil_img, norm_regs, max_snap_pct=2.0)
+
+    return json.dumps({"regions": norm_regs}, separators=(",", ":"))
 
 
 def load_eval_records(jsonl_path: str, max_samples: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -127,6 +241,8 @@ def run_unsloth_inference_on_records(
     records: List[Dict[str, Any]],
     max_new_tokens: int = 512,
     stream_cache_path: Optional[Path] = None,
+    stage: str = "layout_analysis",
+    bbox_format: str = "xyxy",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Run deterministic greedy/low-temp generation on `records` using a loaded Unsloth model.
     Supports incremental checkpointing via `stream_cache_path` so interrupted runs resume cleanly."""
@@ -138,6 +254,7 @@ def run_unsloth_inference_on_records(
     else:
         FastLanguageModel.for_inference(model)
 
+    target_size = STAGE_TARGET_IMAGE_SIZES.get(stage, (392, 504))
     preds: List[Dict[str, Any]] = []
     latencies_ms: List[float] = []
     if stream_cache_path and stream_cache_path.is_file():
@@ -156,9 +273,12 @@ def run_unsloth_inference_on_records(
         rec = records[idx - 1]
         t0 = time.perf_counter()
         sys_text, user_text, image_urls = extract_prompt_and_images(rec)
+        if stage == "bbox_detection" and bbox_format == "xyxy":
+            user_text = user_text + "\nUse [x1, y1, x2, y2] (0-100%) for each region bbox."
+        pil_images: List[Any] = []
         try:
             if is_vision:
-                pil_images = [decode_data_url_to_pil(u) for u in image_urls]
+                pil_images = [decode_data_url_to_pil(u, target_size=target_size) for u in image_urls]
                 user_content: List[Dict[str, Any]] = [{"type": "image"} for _ in pil_images]
                 user_content.append({"type": "text", "text": user_text})
                 messages = []
@@ -166,11 +286,19 @@ def run_unsloth_inference_on_records(
                     messages.append({"role": "system", "content": [{"type": "text", "text": sys_text}]})
                 messages.append({"role": "user", "content": user_content})
 
-                prompt_text = processor_or_tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
+                try:
+                    prompt_text = processor_or_tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                except TypeError:
+                    prompt_text = processor_or_tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
                 inputs = processor_or_tokenizer(
                     images=pil_images if len(pil_images) > 1 else (pil_images[0] if pil_images else None),
                     text=prompt_text,
@@ -202,6 +330,12 @@ def run_unsloth_inference_on_records(
             in_len = inputs["input_ids"].shape[1]
             new_tokens = gen_out[0][in_len:]
             decoded = processor_or_tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+            if stage == "bbox_detection":
+                decoded = convert_pred_to_canonical_xywh(
+                    decoded,
+                    pil_img=pil_images[0] if pil_images else None,
+                    snap_to_ink=True,
+                )
         except Exception as exc:
             decoded = json.dumps({"error": str(exc)})
 
@@ -601,6 +735,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-eval-samples", type=int, default=None, help="Cap val/test samples for fast iteration")
     ap.add_argument("--max-new-tokens", type=int, default=384)
+    ap.add_argument("--bbox-format", default="xyxy", choices=("xyxy", "xywh"), help="Coordinate representation during bbox_detection training/inference")
     ap.add_argument("--auto-improve-rounds", type=int, default=1, help="Number of Karpathy-style tune->eval->error-mine rounds")
     ap.add_argument("--seed", type=int, default=3407)
     args = ap.parse_args(argv)
@@ -668,6 +803,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         val_preds, val_stats = run_unsloth_inference_on_records(
             model, processor, is_vision, val_records, max_new_tokens=args.max_new_tokens,
             stream_cache_path=exp_dir / "baseline_preds_val.jsonl",
+            stage=args.stage,
+            bbox_format=args.bbox_format,
         )
         val_report, val_errors = score_and_mine_failures(args.stage, val_records, val_preds, "val")
         (exp_dir / "baseline_report_val.json").write_text(json.dumps(val_report, indent=2), encoding="utf-8")
@@ -765,6 +902,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             raw_train_records = rng.sample(raw_train_records, needed)
 
         if is_vision:
+            target_size = STAGE_TARGET_IMAGE_SIZES.get(args.stage, (392, 504))
             norm_train: List[Dict[str, Any]] = []
             for r in raw_train_records:
                 new_msgs = []
@@ -772,12 +910,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     role = m.get("role", "user")
                     c = m.get("content", "")
                     if isinstance(c, str):
+                        if role == "assistant" and args.stage == "bbox_detection" and args.bbox_format == "xyxy":
+                            c = convert_target_xywh_to_xyxy(c)
                         new_msgs.append({"role": role, "content": [{"type": "text", "text": c}]})
                     elif isinstance(c, list):
                         new_parts = []
                         for p in c:
                             if isinstance(p, dict) and p.get("type") == "image" and isinstance(p.get("image"), str):
-                                new_parts.append({"type": "image", "image": decode_data_url_to_pil(p["image"])})
+                                new_parts.append({"type": "image", "image": decode_data_url_to_pil(p["image"], target_size=target_size)})
+                            elif isinstance(p, dict) and p.get("type") == "text" and role == "user" and args.stage == "bbox_detection" and args.bbox_format == "xyxy":
+                                new_parts.append({**p, "text": str(p.get("text", "")) + "\nUse [x1, y1, x2, y2] (0-100%) for each region bbox."})
                             else:
                                 new_parts.append(p)
                         new_msgs.append({"role": role, "content": new_parts})
@@ -817,7 +959,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             trainer = SFTTrainer(
                 model=model,
                 processing_class=processor,
-                data_collator=UnslothVisionDataCollator(model, processor, resize="min"),
+                data_collator=UnslothVisionDataCollator(model, processor, resize="max"),
                 train_dataset=train_dataset_obj,
                 args=SFTConfig(**sft_cfg_kwargs),
             )

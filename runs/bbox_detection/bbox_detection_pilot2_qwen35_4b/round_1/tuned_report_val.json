@@ -1,0 +1,30 @@
+{
+  "records": 10,
+  "components": {
+    "bbox_macro_iou": 0.309162,
+    "region_macro_f1": 0.267005,
+    "critical_recall": {
+      "stat_block": null,
+      "table": 0.347826
+    },
+    "per_class_f1": {
+      "footer": 0.0,
+      "graphic": 0.0,
+      "header": 0.0,
+      "heading": 0.372093,
+      "illustration": 0.0,
+      "list": 0.0,
+      "page_number": 0.307692,
+      "paragraph": 0.369565,
+      "subheading": 0.157895,
+      "table": 0.326531
+    },
+    "total_gt_regions": 107,
+    "total_pred_regions": 140
+  },
+  "weights": {
+    "bbox_macro_iou": 0.6,
+    "region_macro_f1": 0.4
+  },
+  "composite": 0.292299
+}

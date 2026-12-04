@@ -1,6 +1,6 @@
 {
   "name": "ttrpg-ocr-console",
-  "version": "0.2.114",
+  "version": "0.2.115",
   "type": "module",
   "license": "MIT",
   "scripts": {

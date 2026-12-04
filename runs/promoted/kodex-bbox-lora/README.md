@@ -1,9 +1,9 @@
 ---
-base_model: unsloth/gemma-4-E4B-it-unsloth-bnb-4bit
+base_model: unsloth/Qwen3.5-4B
 library_name: peft
 pipeline_tag: text-generation
 tags:
-- base_model:adapter:unsloth/gemma-4-E4B-it-unsloth-bnb-4bit
+- base_model:adapter:unsloth/Qwen3.5-4B
 - lora
 - sft
 - transformers
