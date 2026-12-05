@@ -1,0 +1,35 @@
+{
+  "records": 113,
+  "components": {
+    "bbox_macro_iou": 0.824106,
+    "region_macro_f1": 0.783718,
+    "critical_recall": {
+      "stat_block": null,
+      "table": 0.917582
+    },
+    "per_class_f1": {
+      "advertisement": 0.166667,
+      "callout": 0.916667,
+      "caption": 0.0,
+      "footer": 0.857143,
+      "graphic": 0.876404,
+      "header": 0.0,
+      "heading": 0.864865,
+      "illustration": 0.0,
+      "list": 0.380952,
+      "map": 0.333333,
+      "page_number": 0.967442,
+      "paragraph": 0.8223,
+      "sidebar": 0.0,
+      "subheading": 0.81459,
+      "table": 0.87664
+    },
+    "total_gt_regions": 1184,
+    "total_pred_regions": 1298
+  },
+  "weights": {
+    "bbox_macro_iou": 0.6,
+    "region_macro_f1": 0.4
+  },
+  "composite": 0.807951
+}

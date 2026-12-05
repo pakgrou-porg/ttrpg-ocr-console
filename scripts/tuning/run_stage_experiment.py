@@ -54,7 +54,7 @@ import cv_bbox_proposals as cvp  # noqa: E402
 STAGE_TARGET_IMAGE_SIZES: Dict[str, Tuple[int, int]] = {
     "layout_analysis": (392, 504),
     "bbox_detection": (504, 672),
-    "ocr_extraction": (504, 672),
+    "ocr_extraction": (504, 392),
     "tabular_extraction": (504, 504),
 }
 
@@ -62,8 +62,9 @@ STAGE_TARGET_IMAGE_SIZES: Dict[str, Tuple[int, int]] = {
 def decode_data_url_to_pil(url: str, target_size: Tuple[int, int] = (392, 504)):
     """Decode a data:image/...;base64,... URL or file path into a PIL.Image (RGB)
     normalized to a canonical 28px-aligned tensor shape `target_size` so Unsloth's
-    TorchInductor block compiler compiles once with zero dynamic-shape churn."""
-    from PIL import Image
+    TorchInductor block compiler compiles once with zero dynamic-shape churn.
+    Uses aspect-preserving letterbox padding when cropping wide regions."""
+    from PIL import Image, ImageOps
     if url.startswith("data:image/"):
         _, b64 = url.split(",", 1)
         raw = base64.b64decode(b64)
@@ -71,7 +72,12 @@ def decode_data_url_to_pil(url: str, target_size: Tuple[int, int] = (392, 504)):
     else:
         img = Image.open(url).convert("RGB")
     if target_size and img.size != target_size:
-        img = img.resize(target_size, Image.Resampling.LANCZOS)
+        iw, ih = img.size
+        tw, th = target_size
+        if (iw / max(1, ih)) / (tw / max(1, th)) >= 1.30 or (tw / max(1, th)) / (iw / max(1, ih)) >= 1.30:
+            img = ImageOps.pad(img, target_size, method=Image.Resampling.LANCZOS, color=(248, 245, 238))
+        else:
+            img = img.resize(target_size, Image.Resampling.LANCZOS)
     return img
 
 
@@ -937,6 +943,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         for p in c:
                             if isinstance(p, dict) and p.get("type") == "image" and isinstance(p.get("image"), str):
                                 new_parts.append({"type": "image", "image": decode_data_url_to_pil(p["image"], target_size=target_size)})
+                            elif isinstance(p, dict) and p.get("type") == "image_url":
+                                iu = p.get("image_url")
+                                u_str = iu.get("url") if isinstance(iu, dict) else str(iu or "")
+                                new_parts.append({"type": "image", "image": decode_data_url_to_pil(u_str, target_size=target_size)})
                             elif isinstance(p, dict) and p.get("type") == "text" and role == "user" and args.stage == "bbox_detection" and args.bbox_format == "xyxy":
                                 new_parts.append({**p, "text": str(p.get("text", "")) + "\nUse [x1, y1, x2, y2] (0-100%) for each region bbox."})
                             else:

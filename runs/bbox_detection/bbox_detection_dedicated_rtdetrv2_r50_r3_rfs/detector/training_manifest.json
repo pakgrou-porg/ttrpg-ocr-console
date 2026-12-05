@@ -1,0 +1,47 @@
+{
+  "timestamp_utc": "20261205T190348Z",
+  "experiment_id": "bbox_detection_dedicated_rtdetrv2_r50_r3_rfs",
+  "stage": "bbox_detection",
+  "adapter_name": "kodex-vision-bbox-detector",
+  "architecture": "RTDetrV2ForObjectDetection",
+  "base_model": "PekingU/rtdetr_v2_r50vd",
+  "image_resolution": "640x640",
+  "train_pages": 1671,
+  "val_pages": 113,
+  "test_pages": 113,
+  "best_epoch": 2,
+  "best_score_threshold": 0.09,
+  "best_val_composite": 0.8185,
+  "safetensors_file": "model.safetensors",
+  "safetensors_size_bytes": 171658996,
+  "safetensors_sha256": "662721ce5d96af019bfa514af8faab2ce207d51156e37ac9f3706455867a0d5c",
+  "hyperparameters": {
+    "epochs": 4,
+    "batch_size": 8,
+    "grad_accum": 2,
+    "lr": 4e-05,
+    "lr_backbone": 1e-05,
+    "seed": 3407
+  },
+  "train_wall_s": 395.18,
+  "epoch_history": [
+    {
+      "epoch": 2,
+      "train_loss": 10.396,
+      "val_composite": 0.8185,
+      "val_iou": 0.8156,
+      "val_region_f1": 0.8229,
+      "best_threshold": 0.09,
+      "avg_latency_ms": 13.74
+    },
+    {
+      "epoch": 4,
+      "train_loss": 9.5937,
+      "val_composite": 0.8147,
+      "val_iou": 0.8134,
+      "val_region_f1": 0.8165,
+      "best_threshold": 0.09,
+      "avg_latency_ms": 13.32
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "stage": "ocr_extraction",
+  "split": "val",
+  "top_confusions": [],
+  "flag_false_negatives": {},
+  "flag_false_positives": {},
+  "sample_failures": [],
+  "recommended_adjustments": {
+    "oversample_layout_types": [],
+    "oversample_missing_flags": [],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in [] or positive flags in [] by 2x in the next QLoRA round."
+  }
+}

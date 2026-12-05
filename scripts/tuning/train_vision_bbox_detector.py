@@ -111,6 +111,36 @@ class KodexBBoxDetectionDataset(Dataset):
             self.cached_items.append((pil_img, target))
         print(f"  [dataset] Pre-cached {len(self.cached_items)} pages at {img_size}x{img_size} in {time.perf_counter()-t0:.1f}s", flush=True)
 
+    def apply_repeat_factor_oversampling(self) -> None:
+        """Oversample pages containing rare tail classes (< 200 boxes in train) so
+        the detector receives balanced positive gradients for header, advertisement,
+        caption, sidebar, map, illustration, list, and footer."""
+        rare_weights = {
+            LABEL2ID["sidebar"]: 8,
+            LABEL2ID["caption"]: 7,
+            LABEL2ID["advertisement"]: 7,
+            LABEL2ID["header"]: 7,
+            LABEL2ID["map"]: 5,
+            LABEL2ID["illustration"]: 5,
+            LABEL2ID["list"]: 3,
+            LABEL2ID["footer"]: 2,
+        }
+        expanded_records = []
+        expanded_cached = []
+        for rec, item in zip(self.records, self.cached_items):
+            cids = set(item[1]["class_labels"].tolist())
+            rep = 1
+            for rc, w in rare_weights.items():
+                if rc in cids:
+                    rep = max(rep, w)
+            for _ in range(rep):
+                expanded_records.append(rec)
+                expanded_cached.append(item)
+        before = len(self.records)
+        self.records = expanded_records
+        self.cached_items = expanded_cached
+        print(f"  [dataset:RFS] Oversampled rare tail classes: {before} -> {len(self.records)} page exposures/epoch", flush=True)
+
     def __len__(self) -> int:
         return len(self.records)
 
@@ -158,14 +188,16 @@ def run_detector_inference(
     processor: Any,
     dataset: KodexBBoxDetectionDataset,
     device: torch.device,
-    score_threshold: float = 0.24,
+    score_threshold: float = 0.09,
     nms_iou_threshold: float = 0.55,
-    batch_size: int = 8,
+    batch_size: int = 16,
+    class_thresholds: Optional[Dict[str, float]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     model.eval()
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
     preds: List[Dict[str, Any]] = []
     latencies_ms: List[float] = []
+    min_th = min(class_thresholds.values()) if class_thresholds else score_threshold
 
     for pixel_values, _targets, raw_recs in loader:
         t0 = time.perf_counter()
@@ -175,7 +207,7 @@ def run_detector_inference(
         # Convert directly to 0..100 percentage [x1, y1, x2, y2]
         target_sizes = torch.tensor([[100.0, 100.0]] * len(raw_recs), device=device)
         batch_results = processor.post_process_object_detection(
-            outputs, threshold=score_threshold, target_sizes=target_sizes
+            outputs, threshold=min_th, target_sizes=target_sizes
         )
         batch_ms = (time.perf_counter() - t0) * 1000.0
         per_sample_ms = batch_ms / max(1, len(raw_recs))
@@ -184,6 +216,19 @@ def run_detector_inference(
             boxes_xyxy = res["boxes"]      # [N, 4] in 0..100
             scores = res["scores"]         # [N]
             labels = res["labels"]         # [N]
+
+            if class_thresholds and len(boxes_xyxy) > 0:
+                keep_mask = torch.tensor(
+                    [
+                        float(sc) >= class_thresholds.get(ID2LABEL.get(int(lb), "paragraph"), score_threshold)
+                        for sc, lb in zip(scores.cpu().tolist(), labels.cpu().tolist())
+                    ],
+                    dtype=torch.bool,
+                    device=boxes_xyxy.device,
+                )
+                boxes_xyxy = boxes_xyxy[keep_mask]
+                scores = scores[keep_mask]
+                labels = labels[keep_mask]
 
             # Apply class-aware + class-agnostic NMS to suppress duplicate query detections
             if len(boxes_xyxy) > 0:
@@ -250,6 +295,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--lr-backbone", type=float, default=2e-5)
+    ap.add_argument("--oversample-tail", action="store_true", help="Enable Repeat-Factor Sampling (RFS) for rare tail region classes")
     ap.add_argument("--seed", type=int, default=3407)
     args = ap.parse_args(argv)
 
@@ -275,6 +321,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ).to(device)
 
     train_ds = KodexBBoxDetectionDataset(args.train_jsonl, processor, img_size=args.img_size, augment=True)
+    if args.oversample_tail:
+        train_ds.apply_repeat_factor_oversampling()
     val_ds = KodexBBoxDetectionDataset(args.val_jsonl, processor, img_size=args.img_size, augment=False)
     test_ds = KodexBBoxDetectionDataset(args.test_jsonl, processor, img_size=args.img_size, augment=False)
     print(f"[detector] Datasets loaded: train={len(train_ds)} pages, val={len(val_ds)} pages, test={len(test_ds)} pages", flush=True)
@@ -432,13 +480,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     val_lat = epoch_history[-1]["avg_latency_ms"] if epoch_history else 30.0
     vram_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
 
-    promoted = best_val_composite > 0.3256
+    promoted = best_val_composite > 0.8211
     if promoted:
         prom_dir = runs_root / "promoted" / "kodex-vision-bbox-detector"
         if prom_dir.exists():
             shutil.rmtree(prom_dir)
         shutil.copytree(det_dir, prom_dir)
-        print(f"\n[detector] 🏆 NEW STAGE 2 CHAMPION ({best_val_composite:.4f} > 0.3256)! Promoted to {prom_dir}")
+        print(f"\n[detector] 🏆 NEW STAGE 2 CHAMPION ({best_val_composite:.4f} > 0.8211)! Promoted to {prom_dir}")
 
     rse.append_to_ledger_and_leaderboard(runs_root, {
         "timestamp_utc": manifest["timestamp_utc"],

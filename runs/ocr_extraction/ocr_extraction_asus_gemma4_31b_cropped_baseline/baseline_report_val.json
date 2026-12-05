@@ -1,0 +1,12 @@
+{
+  "records": 16,
+  "components": {
+    "token_f1": 0.739101,
+    "abbreviation_recall": 1.0
+  },
+  "weights": {
+    "token_f1": 0.7,
+    "abbreviation_recall": 0.3
+  },
+  "composite": 0.817371
+}

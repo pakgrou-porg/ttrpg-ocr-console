@@ -1,0 +1,15 @@
+{
+  "timestamp_utc": "20261205T190643Z",
+  "experiment_id": "bbox_detection_dedicated_rtdetrv2_r50_soup",
+  "stage": "bbox_detection",
+  "adapter_name": "kodex-vision-bbox-detector",
+  "architecture": "RTDetrV2ForObjectDetection (Model Soup 0.55*R2 + 0.45*R3_RFS)",
+  "base_model": "PekingU/rtdetr_v2_r50vd",
+  "image_resolution": "640x640",
+  "best_score_threshold": 0.08,
+  "best_val_composite": 0.8287,
+  "best_test_composite": 0.808,
+  "safetensors_file": "model.safetensors",
+  "safetensors_size_bytes": 171658996,
+  "safetensors_sha256": "d11175afc03d27b72e610cbecc71b27d94930d840efc725f0dcdce774d37e6f7"
+}
