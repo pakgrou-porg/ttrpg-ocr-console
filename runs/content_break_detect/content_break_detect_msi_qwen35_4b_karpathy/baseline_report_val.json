@@ -1,0 +1,14 @@
+{
+  "records": 16,
+  "components": {
+    "break_heading_type_f1": 0.326389,
+    "magazine_jump_exact": 1.0,
+    "break_precision": 0.382812,
+    "break_recall": 0.330729
+  },
+  "weights": {
+    "break_heading_type_f1": 0.6,
+    "magazine_jump_exact": 0.4
+  },
+  "composite": 0.595833
+}

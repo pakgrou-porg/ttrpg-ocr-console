@@ -1,0 +1,22 @@
+{
+  "stage": "content_break_detect",
+  "split": "test",
+  "top_confusions": [],
+  "flag_false_negatives": {},
+  "flag_false_positives": {},
+  "sample_failures": [
+    {
+      "pageId": 7034,
+      "documentId": 381,
+      "pageNumber": 360,
+      "reason": "unparseable_json",
+      "raw_excerpt": "{\"page_number\":360,\"printed_page_label\":[unnumbered],\"structural_breaks\":[],\"continuity\":{\"continues_from_previous_page\":false,\"continues_to_next_page\":false,\"continues_to_printed_page\":null,\"continue"
+    }
+  ],
+  "recommended_adjustments": {
+    "oversample_layout_types": [],
+    "oversample_missing_flags": [],
+    "oversample_factor": 2,
+    "notes": "Oversample training pages with layout_type in [] or positive flags in [] by 2x in the next QLoRA round."
+  }
+}

@@ -32,6 +32,12 @@ import {
   detectAndCorrectPageRotation,
   detectDocumentMajorityIsPortrait,
 } from "./rotationDetection";
+import {
+  buildDocumentMasterTocSkeleton,
+  formatPageMasterTocGrounding,
+  FRONT_MATTER_TOC_MAX_PAGES,
+  type DocumentMasterTocSkeleton,
+} from "./tocGrounding";
 
 const execFileAsync = promisify(execFile);
 
@@ -589,11 +595,12 @@ function buildContentBreakInput(params: {
   runningContext: { chapter: string | null; section: string | null; subsection: string | null };
   prevEnvelope?: { runningHeader: string | null; runningFooter: string | null };
   currentEnvelope?: { runningHeader: string | null; runningFooter: string | null };
+  masterTocSkeleton?: DocumentMasterTocSkeleton | null;
 }): { text: string; jumpHints: ReturnType<typeof detectMagazineJumpMarkers> } {
   const {
     pageNum, printedPageLabel, documentTitle, documentType,
     prevRawText, currentRawText, structuredData, regions, nativeText, runningContext,
-    prevEnvelope, currentEnvelope,
+    prevEnvelope, currentEnvelope, masterTocSkeleton,
   } = params;
 
   const combinedForJumpScan = [
@@ -644,6 +651,10 @@ function buildContentBreakInput(params: {
       `section=${runningContext.section ? `"${runningContext.section}"` : "none"}, ` +
       `subsection=${runningContext.subsection ? `"${runningContext.subsection}"` : "none"}`,
     );
+  }
+
+  if (masterTocSkeleton) {
+    parts.push(formatPageMasterTocGrounding(masterTocSkeleton, pageNum, printedPageLabel));
   }
 
   if (jumpHints.continuesToPrintedPage || jumpHints.continuedFromPrintedPage) {
@@ -1959,6 +1970,28 @@ async function _runJob(jobId: number): Promise<number | null> {
   // ── Per-page stages ───────────────────────────────────────────────────────
   const confidences: number[] = [];
   let processedPages = 0;
+  const runtimeMasterTocSkeleton = activeStageSet.has("content_break_detect")
+    ? buildDocumentMasterTocSkeleton({
+        documentId,
+        documentTitle: docRecord?.title ?? docRecord?.filename ?? null,
+        documentType: docRecord?.documentType ?? null,
+        frontMatterMaxPages: FRONT_MATTER_TOC_MAX_PAGES,
+        pages: Array.from(existingPageMap.values()).map(p => {
+          const o = existingOcrMap.get(p.id);
+          const lMeta = ((p as any).layoutMetadata as Record<string, unknown> | null) ?? {};
+          return {
+            pageNumber: p.pageNumber,
+            printedPageLabel: p.printedPageLabel ?? null,
+            runningHeader: typeof lMeta.running_header === "string" ? lMeta.running_header : null,
+            runningFooter: typeof lMeta.running_footer === "string" ? lMeta.running_footer : null,
+            rawText: o?.correctedText ?? o?.rawText ?? p.nativeText ?? null,
+            nativeText: p.nativeText ?? null,
+            structuredData: (o?.structuredData as Record<string, unknown> | null) ?? null,
+            regions: Array.isArray(p.contentRegions) ? (p.contentRegions as any[]) : [],
+          };
+        }),
+      })
+    : null;
 
   for (let i = 0; i < pageFiles.length; i++) {
     // Check before each page: deleted/cancelled → stop; pause requested → save progress and stop.
@@ -2381,6 +2414,7 @@ async function _runJob(jobId: number): Promise<number | null> {
           },
           prevEnvelope: prevPageEnvelope,
           currentEnvelope,
+          masterTocSkeleton: runtimeMasterTocSkeleton,
         });
 
         const cbContent: UserContentPart[] = [{ type: "text", text: cbText }];
@@ -3905,6 +3939,32 @@ export async function exportStageDatasetAsJsonl(params: {
   const ocrs = await getOcrResultsByPageIds(allPages.map(p => p.id)).catch(() => []);
   const ocrMap = new Map(ocrs.map(r => [r.pageId, r]));
 
+  const masterTocSkeleton = stage === "content_break_detect"
+    ? buildDocumentMasterTocSkeleton({
+        documentId,
+        documentTitle: doc?.title ?? doc?.filename ?? null,
+        documentType: doc?.documentType ?? null,
+        frontMatterMaxPages: FRONT_MATTER_TOC_MAX_PAGES,
+        pages: allPages.map(p => {
+          const o = ocrMap.get(p.id);
+          const lMeta = ((p as any).layoutMetadata as Record<string, unknown> | null) ?? {};
+          return {
+            pageNumber: p.pageNumber,
+            printedPageLabel: p.printedPageLabel ?? null,
+            runningHeader: typeof lMeta.running_header === "string" ? lMeta.running_header : null,
+            runningFooter: typeof lMeta.running_footer === "string" ? lMeta.running_footer : null,
+            rawText: o?.correctedText ?? o?.rawText ?? p.nativeText ?? null,
+            nativeText: p.nativeText ?? null,
+            structuredData: normalizeOcrStructuredDataForTraining(
+              (o?.structuredData as Record<string, unknown> | null) ?? null,
+              o?.correctedText ?? o?.rawText ?? p.nativeText ?? null,
+            ),
+            regions: Array.isArray(p.contentRegions) ? (p.contentRegions as any[]) : [],
+          };
+        }),
+      })
+    : null;
+
   const lines: string[] = [];
   let prevRawText: string | null = null;
   let prevEnvelope: { runningHeader: string | null; runningFooter: string | null } = {
@@ -4082,6 +4142,7 @@ export async function exportStageDatasetAsJsonl(params: {
         runningContext: { chapter: null, section: null, subsection: null },
         prevEnvelope,
         currentEnvelope: curEnv,
+        masterTocSkeleton,
       });
       const VALID_BREAK_TYPES = new Set(["chapter", "section", "subsection", "appendix"]);
       const breaks = (Array.isArray(page.structuralBreaks) ? page.structuralBreaks : []).filter((b: any) =>

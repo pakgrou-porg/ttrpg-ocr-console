@@ -1,6 +1,6 @@
 # Evos' Infinite Kodex — Stage Model Tuning & Evaluation Leaderboard
 
-*Last updated: 2026-12-05 19:47:16 UTC*
+*Last updated: 2026-12-05 21:12:23 UTC*
 
 | Timestamp (UTC) | Experiment ID | Stage | Role / Phase | Base Model / Endpoint | Split | Samples | Composite Score | Key Sub-Metrics | Avg Latency | Peak VRAM | Promoted |
 |---|---|---|---|---|---|---:|---:|---|---:|---:|---|
@@ -40,3 +40,7 @@
 | 20261205T192720Z | `ocr_extraction_msi_qwen35_4b_cropped_karpathy` | `ocr_extraction` | **baseline_zero_shot** | `unsloth/Qwen3.5-4B` | `val` | 16 | **0.8689** | `token_f1=0.813`, `abbreviation_recall=1.000` | 4515 ms | 3772 MB | — |
 | 20261205T144500Z | `ocr_extraction_msi_qwen35_4b_cropped_karpathy_round_1` | `ocr_extraction` | **tuned_qlora_cropped_round_1** | `unsloth/Qwen3.5-4B + kodex-ocr-lora (r=16, bbox-cropped)` | `val` | 16 | **0.8715** | `token_f1=0.816`, `abbreviation_recall=1.000`, `train_loss=0.812`, `safetensors_sha256=664208f9d3506e37` | 10026 ms | 3923 MB | ✅ YES |
 | 20261205T144500Z | `ocr_extraction_msi_qwen35_4b_cropped_karpathy_round_1` | `ocr_extraction` | **tuned_qlora_cropped_round_1** | `unsloth/Qwen3.5-4B + kodex-ocr-lora (r=16, bbox-cropped)` | `test` | 16 | **0.9087** | `token_f1=0.870`, `abbreviation_recall=1.000`, `train_loss=0.812`, `safetensors_sha256=664208f9d3506e37` | 10325 ms | 3923 MB | ✅ YES |
+| 20261205T203744Z | `content_break_detect_asus_gemma4_31b_baseline` | `content_break_detect` | **baseline_endpoint** | `google/gemma-4-31B-it-qat-w4a16-ct @ http://10.116.2.56:11434/v1` | `val` | 16 | **0.4946** | `break_heading_type_f1=0.158`, `magazine_jump_exact=1.000`, `break_precision=0.250`, `break_recall=0.133` | 24102 ms | 0 MB | — |
+| 20261205T204600Z | `content_break_detect_msi_qwen35_4b_karpathy` | `content_break_detect` | **baseline_zero_shot** | `unsloth/Qwen3.5-4B` | `val` | 16 | **0.5958** | `break_heading_type_f1=0.326`, `magazine_jump_exact=1.000`, `break_precision=0.383`, `break_recall=0.331` | 10202 ms | 4208 MB | — |
+| 20261205T161000Z | `content_break_detect_msi_qwen35_4b_karpathy_round_1` | `content_break_detect` | **tuned_qlora_toc15_grounded_round_1** | `unsloth/Qwen3.5-4B + kodex-breaks-lora (r=16, 15p-TOC Grounded)` | `val` | 16 | **0.7075** | `break_heading_type_f1=0.512`, `magazine_jump_exact=1.000`, `break_precision=0.508`, `break_recall=0.531` | 11754 ms | 4597 MB | ✅ YES |
+| 20261205T161000Z | `content_break_detect_msi_qwen35_4b_karpathy_round_1` | `content_break_detect` | **tuned_qlora_toc15_grounded_round_1** | `unsloth/Qwen3.5-4B + kodex-breaks-lora (r=16, 15p-TOC Grounded)` | `test` | 16 | **0.6625** | `break_heading_type_f1=0.438`, `magazine_jump_exact=1.000`, `break_precision=0.438`, `break_recall=0.438` | 14122 ms | 4597 MB | ✅ YES |

@@ -43,6 +43,7 @@ All 5 stage datasets are exported from the 10-document, 1,381-page corpus and pa
 | **Stage 2 (`bbox_detection`) — Dedicated Vision Detector 🏆** | `kodex-vision-bbox-detector` (`RT-DETR-v2-R50vd`, R2+R3_RFS Soup) | `PekingU/rtdetr_v2_r50vd` | Full 42M Detector (`GIoU + VFL`) | `d11175afc03d27b7...` (`171.7 MB`) | `runs/promoted/kodex-vision-bbox-detector` | `/home/karlm/kodex/models/loras/kodex-vision-bbox-detector` | **`0.8287` (`val`) / `0.8094` (`test`) @ `13.4 ms/page`** |
 | **Stage 3 (`tabular_extraction`) 🏆** | `kodex-tabular-lora` (`r=32`, expanded 461-crop dataset) | `unsloth/Qwen3.5-4B` | `r=32, α=64` | `2da56180c61d1078...` (`310.1 MB`) | `runs/promoted/kodex-tabular-lora` | `/home/karlm/kodex/models/loras/kodex-tabular-lora` | **`0.7684` (`val`) / `0.8047` (`test`)** |
 | **Stage 4 (`ocr_extraction` — BBox-Cropped) 🏆** | `kodex-ocr-lora` (`r=16`, lang-only, 699 crops) | `unsloth/Qwen3.5-4B` | `r=16, α=32` | `664208f9d3506e37...` (`135.2 MB`) | `runs/promoted/kodex-ocr-lora` | `/home/karlm/kodex/models/loras/kodex-ocr-lora` | **`0.8715` (`val`) / `0.9087` (`test`) (`100%` abbrev recall)** |
+| **Stage 5 (`content_break_detect` — 15p TOC Grounded) 🏆** | `kodex-breaks-lora` (`r=16`, 15p Front-Matter TOC + Skeleton) | `unsloth/Qwen3.5-4B` | `r=16, α=32` | `49a68a10bae50fd0...` (`135.2 MB`) | `runs/promoted/kodex-breaks-lora` | `/home/karlm/kodex/models/loras/kodex-breaks-lora` | **`0.7075` (`val`) / `0.6625` (`test`) (`3.25×` break F1 vs 31B)** |
 
 ---
 

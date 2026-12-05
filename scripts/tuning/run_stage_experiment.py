@@ -316,12 +316,24 @@ def run_unsloth_inference_on_records(
                 if sys_text:
                     messages.append({"role": "system", "content": sys_text})
                 messages.append({"role": "user", "content": user_text})
-                inputs = processor_or_tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=True,
-                    add_generation_prompt=True,
+                try:
+                    prompt_text = processor_or_tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                except TypeError:
+                    prompt_text = processor_or_tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                tok = getattr(processor_or_tokenizer, "tokenizer", processor_or_tokenizer)
+                inputs = tok(
+                    prompt_text,
+                    add_special_tokens=False,
                     return_tensors="pt",
-                    return_dict=True,
                 ).to(device)
 
             with torch.inference_mode():
@@ -955,10 +967,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 norm_train.append({"messages": new_msgs})
             train_dataset_obj: Any = norm_train
         else:
-            formatted = [
-                {"text": processor.apply_chat_template(r["messages"], tokenize=False, add_generation_prompt=False)}
-                for r in raw_train_records
-            ]
+            formatted = []
+            for r in raw_train_records:
+                try:
+                    txt = processor.apply_chat_template(
+                        r["messages"], tokenize=False, add_generation_prompt=False, enable_thinking=False
+                    )
+                except TypeError:
+                    txt = processor.apply_chat_template(
+                        r["messages"], tokenize=False, add_generation_prompt=False
+                    )
+                formatted.append({"text": txt})
             train_dataset_obj = Dataset.from_list(formatted)
 
         sft_cfg_kwargs: Dict[str, Any] = dict(
@@ -993,9 +1012,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args=SFTConfig(**sft_cfg_kwargs),
             )
         else:
+            sft_cfg_kwargs["dataset_text_field"] = "text"
+            tok = getattr(processor, "tokenizer", processor)
             trainer = SFTTrainer(
                 model=model,
-                processing_class=processor,
+                processing_class=tok,
                 train_dataset=train_dataset_obj,
                 args=SFTConfig(**sft_cfg_kwargs),
             )
