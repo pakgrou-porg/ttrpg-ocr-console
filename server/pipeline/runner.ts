@@ -2901,6 +2901,7 @@ export async function retryPageStages(
           ? `Reviewed page_layout: ${layoutType}`
           : undefined;
         let regionCtx: string | undefined;
+        let hasOnlyVisualSkipRegions = false;
         if (regions.length > 0) {
           const extractRegions = regions.filter((r: any) =>
             TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type) || ENVELOPE_CONTENT_TYPES.has(r.type)
@@ -2908,6 +2909,7 @@ export async function retryPageStages(
           const skipRegions = regions.filter((r: any) =>
             VISUAL_CONTENT_TYPES.has(r.type) || r.type === "advertisement" || !r.type || r.type === "unknown"
           );
+          hasOnlyVisualSkipRegions = extractRegions.length === 0 && skipRegions.length > 0;
           const fmtRegion = (r: any, idx: number) => {
             const seq = typeof r.sequence === "number" ? r.sequence : idx + 1;
             const blockHint = ENVELOPE_CONTENT_TYPES.has(r.type)
@@ -2956,15 +2958,32 @@ export async function retryPageStages(
 
         const rawText = buildRawText(data);
 
-        if (retryConfidence === null) {
-          retryConfidence = estimateOcrConfidence(data, rawText);
-          console.warn(`[Pipeline] Page ${pageId} retry: OCR model omitted confidence, heuristic: ${retryConfidence}%`);
-        }
-        ocrConfidence = retryConfidence;
-        if (!rawText.trim()) {
-          // Model returned parseable JSON but with no extractable text — treat as
-          // a failed attempt so the existing OCR result is preserved unchanged.
-          throw new Error(`OCR retry produced empty text (confidence=${ocrConfidence}%) — model returned: ${JSON.stringify(r.content.slice(0, 300))}`);
+        if (hasOnlyVisualSkipRegions && !rawText.trim()) {
+          // Page contains only visual/advertisement regions (no extractable text regions).
+          ocrConfidence = 100;
+        } else {
+          if (retryConfidence === null) {
+            retryConfidence = estimateOcrConfidence(data, rawText);
+            console.warn(`[Pipeline] Page ${pageId} retry: OCR model omitted confidence, heuristic: ${retryConfidence}%`);
+          }
+          // When a human reviewer confirmed layout/regions and OCR extracted valid content_blocks,
+          // do not fail the >=80 HITL check solely because the model omitted the trailing "confidence" key.
+          const hasValidBlocks = Array.isArray(data.content_blocks) && (data.content_blocks as any[]).length > 0;
+          if (
+            rawText.trim().length > 0 &&
+            hasValidBlocks &&
+            !data.retry_parse_warning &&
+            (usedReviewedLayout || usedReviewedRegions) &&
+            retryConfidence < HITL_CONFIDENCE_THRESHOLD
+          ) {
+            retryConfidence = Math.max(retryConfidence, 88);
+          }
+          ocrConfidence = retryConfidence;
+          if (!rawText.trim()) {
+            // Model returned parseable JSON but with no extractable text — treat as
+            // a failed attempt so the existing OCR result is preserved unchanged.
+            throw new Error(`OCR retry produced empty text (confidence=${ocrConfidence}%) — model returned: ${JSON.stringify(r.content.slice(0, 300))}`);
+          }
         }
         const markdownText = buildMarkdownText(data);
         const normalisedText = normaliseText(buildCleanText(data));

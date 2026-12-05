@@ -16,8 +16,8 @@ interface CircuitState {
 
 const providerCircuit = new Map<number, CircuitState>();
 
-const CIRCUIT_TRIP_THRESHOLD = 3;
-export const CIRCUIT_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
+const CIRCUIT_TRIP_THRESHOLD = 4;
+export const CIRCUIT_COOLDOWN_MS = 60 * 1000; // 60 seconds
 
 function getCircuit(id: number): CircuitState {
   let state = providerCircuit.get(id);
@@ -164,6 +164,28 @@ function canDiscoverLoadedModel(provider: any): boolean {
 }
 
 async function discoverLoadedModels(provider: any, headers: Record<string, string>): Promise<string[]> {
+  // For LM Studio, /api/v0/models reports `state: "loaded"` vs `"not-loaded"`,
+  // whereas /v1/models lists every downloaded GGUF on disk. Prefer loaded models first.
+  if (provider.providerType === "lm_studio") {
+    try {
+      const host = provider.baseUrl.replace(/\/$/, "");
+      const portStr = provider.port ? `:${provider.port}` : "";
+      const v0Res = await fetch(`${host}${portStr}/api/v0/models`, {
+        headers,
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (v0Res.ok) {
+        const v0Data = await v0Res.json() as { data?: Array<{ id?: string; state?: string; type?: string }> };
+        const all = v0Data.data ?? [];
+        const loaded = all
+          .filter(m => m.state === "loaded" && m.type !== "embeddings" && m.id)
+          .map(m => m.id!);
+        if (loaded.length > 0) return loaded;
+      }
+    } catch {
+      // Fall through to /v1/models
+    }
+  }
   const res = await fetch(`${providerBaseUrl(provider)}/models`, {
     headers,
     signal: AbortSignal.timeout(10_000),
@@ -174,7 +196,9 @@ async function discoverLoadedModels(provider: any, headers: Record<string, strin
 }
 
 function isMissingModelResponse(status: number, body: string): boolean {
-  return status === 404 && /model[\s\S]{0,160}(does not exist|not found)/i.test(body);
+  if (status === 404 && /model[\s\S]{0,160}(does not exist|not found)/i.test(body)) return true;
+  if (status === 400 && /failed to load model|model[\s\S]{0,160}(not found|not loaded|does not exist)/i.test(body)) return true;
+  return false;
 }
 
 function isUnsupportedResponseFormat(status: number, body: string): boolean {
@@ -368,7 +392,8 @@ async function dispatchToProvider(
 
   const data = await res.json() as any;
   const durationMs = Date.now() - startMs;
-  const rawContent = data.choices?.[0]?.message?.content ?? "";
+  const msgObj = data.choices?.[0]?.message ?? {};
+  const rawContent = msgObj.content || msgObj.reasoning_content || "";
   let content = typeof rawContent === "string"
     ? rawContent
     : (rawContent as any[])

@@ -98,6 +98,7 @@ const LAYOUT_TYPES = [
   "illustration_with_text",
   "index",
   "appendix",
+  "periodical_mixed",
   "mixed",
   "unknown",
 ] as const;
@@ -1028,8 +1029,8 @@ function HitlCard({ item, onResolved, isSelected, onToggle, isActive, onActivate
     const correctedSd = item.ocr?.correctedStructuredData as any;
     const hasLayout    = !!(item.page?.layoutType || sd?.layout_type || sd?.layout || sd?.layout_metadata || sd?.page_layout);
     const hasRegions   = !!(item.page?.contentRegions || sd?.regions || sd?.bounding_boxes || sd?.content_regions);
-    const hasStructure = !!(sd?.chapter || sd?.section || sd?.subsection || sd?.headings || sd?.document_summary || sd?.page_summary || sd?.summary);
-    const hasJson      = !!sd;
+    const hasStructure = !!(sd?.content_blocks || item.page?.structuralBreaks || sd?.chapter || sd?.section || sd?.subsection || sd?.headings || sd?.document_summary || sd?.page_summary || sd?.summary);
+    const hasJson      = !!(sd || item.ocr?.rawText);
     // Pre-populate layout from the previously saved correction so body_text metadata
     // (columns, has_table, etc.) is restored on re-open instead of resetting to defaults.
     const savedLayoutCorrection = correctedSd?.layout_correction;

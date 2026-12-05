@@ -35,8 +35,10 @@ const HTTP_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
  * Per-attempt wall-clock timeout (ms).
  * Network errors fail near-instantly so this budget is only consumed by
  * genuinely slow or hung inference servers / large Drive downloads.
+ * Set to 240s (4 min) so dense multi-column TTRPG pages on local 31B/35B VLMs
+ * complete without premature AbortError timeouts.
  */
-export const PER_ATTEMPT_TIMEOUT_MS = 120_000; // 2 min
+export const PER_ATTEMPT_TIMEOUT_MS = 240_000; // 4 min
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
