@@ -412,13 +412,15 @@ function inferColumnsFromRegions(regions: any[]): number | null {
   const rawBaseColumns = Number(base?.[0]?.columns);
   const columns = Number.isFinite(explicitHitlColumns) && explicitHitlColumns >= 1
     ? Math.max(1, Math.min(4, Math.round(explicitHitlColumns)))
-    : legacyType?.impliedColumns
-      ? legacyType.impliedColumns
-      : inferredCols !== null
-        ? inferredCols
-        : Number.isFinite(rawBaseColumns) && rawBaseColumns >= 1
-          ? Math.max(1, Math.min(4, Math.round(rawBaseColumns)))
-          : 1;
+    : Number.isFinite(rawBaseColumns) && rawBaseColumns >= 2
+      ? Math.max(1, Math.min(4, Math.round(rawBaseColumns)))
+      : legacyType?.impliedColumns
+        ? legacyType.impliedColumns
+        : inferredCols !== null
+          ? inferredCols
+          : Number.isFinite(rawBaseColumns) && rawBaseColumns >= 1
+            ? Math.max(1, Math.min(4, Math.round(rawBaseColumns)))
+            : 1;
 
   const baseNotes = typeof base?.[0]?.reading_flow_notes === "string" ? (base![0].reading_flow_notes as string) : null;
   const baseNotesAlt = typeof base?.[0]?.notes === "string" ? (base![0].notes as string) : null;
