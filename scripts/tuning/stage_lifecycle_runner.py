@@ -917,10 +917,104 @@ def serve_http(manager: StageModelLifecycleManager, host: str, port: int) -> Non
                 return
             self._send_json(404, {"error": f"Unknown path {self.path}"})
 
+        def _chat_completion(self, body: Dict[str, Any]) -> Dict[str, Any]:
+            """OpenAI-compatible /v1/chat/completions facade over the stage lifecycle runner.
+
+            Lets the five promoted custom stage adapters be registered and invoked as
+            ordinary `llm_providers` rows (provider_type = local_stage_adapter) while
+            still using on-demand activate -> infer -> deactivate VRAM handling.
+            """
+            model_id = str(body.get("model") or "").strip()
+            stage = ADAPTER_ID_TO_STAGE.get(model_id)
+            if stage is None and model_id in STAGE_MODEL_SPECS:
+                stage = model_id
+            if stage is None:
+                raise ValueError(
+                    f"Unknown stage adapter '{model_id}'. Known: "
+                    + ", ".join(sorted(list(STAGE_MODEL_SPECS.keys()) + list(ADAPTER_ID_TO_STAGE.keys())))
+                )
+
+            messages = body.get("messages") or []
+            images: List[str] = []
+            text_parts: List[str] = []
+            system_prompt = ""
+            for msg in messages:
+                role = str(msg.get("role") or "user")
+                content = msg.get("content")
+                if isinstance(content, str):
+                    if role == "system":
+                        system_prompt = content
+                    else:
+                        text_parts.append(content)
+                    continue
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = part.get("type")
+                    if ptype == "text":
+                        if role == "system":
+                            system_prompt = str(part.get("text") or "")
+                        else:
+                            text_parts.append(str(part.get("text") or ""))
+                    elif ptype in ("image_url", "image"):
+                        raw = part.get("image_url") if ptype == "image_url" else part.get("image")
+                        if isinstance(raw, dict):
+                            raw = raw.get("url")
+                        if isinstance(raw, str) and raw.strip():
+                            images.append(raw.strip())
+
+            spec = STAGE_MODEL_SPECS[stage]
+            result = manager.run_stage(
+                stage=stage,
+                payload={
+                    "image": images[0] if images else None,
+                    "images": images,
+                    "prompt": "\n".join(text_parts).strip(),
+                    "system_prompt": system_prompt,
+                    "max_tokens": body.get("max_tokens") or spec.default_max_new_tokens,
+                    "regions": body.get("regions") or [],
+                    "layout_metadata": body.get("layout_metadata") or {},
+                    "crop_regions": body.get("crop_regions", spec.crop_regions),
+                },
+                mode=str(body.get("lifecycle_mode") or "hitl_interactive"),
+                auto_deactivate=bool(body.get("auto_deactivate", False)),
+            )
+            content = json.dumps(result.get("result"), separators=(",", ":"))
+            return {
+                "id": f"stage-{int(time.time() * 1000)}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": spec.adapter_id,
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": content},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+                "stage_lifecycle": {
+                    "stage": spec.stage,
+                    "adapter": spec.adapter_id,
+                    "base_model": spec.base_model_id,
+                    "duration_ms": result.get("duration_ms"),
+                    "vram": manager.status().get("vram"),
+                },
+            }
+
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             try:
+                if self.path == "/v1/chat/completions":
+                    self._send_json(200, self._chat_completion(body))
+                    return
                 if self.path == "/lifecycle/activate":
                     st = manager.activate(
                         stage=body["stage"],
