@@ -38,6 +38,10 @@ import {
   FRONT_MATTER_TOC_MAX_PAGES,
   type DocumentMasterTocSkeleton,
 } from "./tocGrounding";
+import {
+  defaultStageLifecycleCoordinator,
+  buildStageLifecyclePlan,
+} from "./stageLifecycleRunner";
 
 const execFileAsync = promisify(execFile);
 
@@ -1970,6 +1974,18 @@ async function _runJob(jobId: number): Promise<number | null> {
   // ── Per-page stages ───────────────────────────────────────────────────────
   const confidences: number[] = [];
   let processedPages = 0;
+  const stageLifecyclePlan = buildStageLifecyclePlan(
+    activeStages,
+    defaultStageLifecycleCoordinator.getStatus().activeStage,
+  );
+  if (stageLifecyclePlan.length > 0) {
+    console.log(
+      `[StageLifecycle] Job ${jobId} batch lifecycle plan: ` +
+      stageLifecyclePlan
+        .map(p => `${p.stage}(${p.adapterId}:${p.activationStrategy}->${p.deactivationAfterStage})`)
+        .join(" -> "),
+    );
+  }
   const runtimeMasterTocSkeleton = activeStageSet.has("content_break_detect")
     ? buildDocumentMasterTocSkeleton({
         documentId,
@@ -2069,6 +2085,7 @@ async function _runJob(jobId: number): Promise<number | null> {
 
     // ── Stage 1 (Serial): layout_analysis on raw full-colour image ──────────
     if (activeStageSet.has("layout_analysis") && rawImgPart) {
+      await defaultStageLifecycleCoordinator.activateStage("layout_analysis", "batch_ingestion");
       await updateIngestionJobStatus(jobId, { currentStage: "layout_analysis", processedPages });
       const layoutContent: UserContentPart[] = [
         rawImgPart,
@@ -2103,6 +2120,7 @@ async function _runJob(jobId: number): Promise<number | null> {
 
     // ── Stage 2 (Serial after layout_analysis): bbox_detection on raw image ─
     if (activeStageSet.has("bbox_detection") && rawImgPart) {
+      await defaultStageLifecycleCoordinator.activateStage("bbox_detection", "batch_ingestion");
       await updateIngestionJobStatus(jobId, { currentStage: "bbox_detection", processedPages });
       const bboxContent: UserContentPart[] = [
         rawImgPart,
@@ -2163,6 +2181,7 @@ async function _runJob(jobId: number): Promise<number | null> {
     // ── Stage 3: ocr_extraction ─────────────────────────────────────────────
     if (activeStageSet.has("ocr_extraction") && ocrImgPart) {
       try {
+        await defaultStageLifecycleCoordinator.activateStage("ocr_extraction", "batch_ingestion");
         await updateIngestionJobStatus(jobId, { currentStage: "ocr_extraction", processedPages });
         const columnCount = typeof layoutData.columns === "number" ? layoutData.columns : null;
         const contextParts: string[] = [];
@@ -2305,6 +2324,7 @@ async function _runJob(jobId: number): Promise<number | null> {
       || regions.some((r: any) => r.type === "table" || r.type === "stat_block");
     if (activeStageSet.has("tabular_extraction") && hasTableContent) {
       try {
+        await defaultStageLifecycleCoordinator.activateStage("tabular_extraction", "batch_ingestion");
         await updateIngestionJobStatus(jobId, { currentStage: "tabular_extraction", processedPages });
         const tableRegions = regions.filter((r: any) => r.type === "table" || r.type === "stat_block");
         const nativeTextForTable = nativePageTexts[i];
@@ -2393,6 +2413,7 @@ async function _runJob(jobId: number): Promise<number | null> {
     if (activeStageSet.has("content_break_detect") && (currentRawText !== null || nativePageTexts[i] !== null)) {
       const effectivePageText = currentRawText ?? nativePageTexts[i] ?? "";
       try {
+        await defaultStageLifecycleCoordinator.activateStage("content_break_detect", "batch_ingestion");
         await updateIngestionJobStatus(jobId, { currentStage: "content_break_detect", processedPages });
         const printedLabel = currentEnvelope.printedPageLabel
           ?? existingPage?.printedPageLabel
@@ -2593,7 +2614,8 @@ async function _runJob(jobId: number): Promise<number | null> {
     console.log(`[Pipeline] Job ${jobId}: page ${pageNum}/${totalDocPages} (confidence: ${ocrConfidence})`);
   }
 
-  // ── Finalize this block ───────────────────────────────────────────────────
+  // ── Finalize this block & release batch stage model VRAM ──────────────────
+  await defaultStageLifecycleCoordinator.deactivateStage("deactivate").catch(() => {});
   const avgConfidence = confidences.length > 0
     ? Math.round(confidences.reduce((a, b) => a + b, 0) / confidences.length)
     : 0;
@@ -2856,13 +2878,15 @@ export async function retryPageStages(
     // layout_analysis (serial Step 1 — uses raw full-colour image)
     if (stages.includes("layout_analysis")) {
       try {
-        const content: UserContentPart[] = [rawImgPart, { type: "text", text: "Classify the layout type and structure of this page. Reply with ONLY a JSON object — start with { and end with }." }];
-        const r = await invokeStage("layout_analysis", content, surroundingContext, PROMPT_LAYOUT_ANALYSIS,
-          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_LAYOUT, validateResult: assertLayoutInvokeResult }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
-        modelTrace.layout_analysis = r.model;
-        layoutData = validateLayoutData(parseJsonResponse(r.content));
-        layoutType = (layoutData.layout_type as string) || undefined;
-        await updateDocumentPage(pageId, { layoutType, layoutMetadata: layoutData } as any);
+        await defaultStageLifecycleCoordinator.withHitlStageLease("layout_analysis", async () => {
+          const content: UserContentPart[] = [rawImgPart, { type: "text", text: "Classify the layout type and structure of this page. Reply with ONLY a JSON object — start with { and end with }." }];
+          const r = await invokeStage("layout_analysis", content, surroundingContext, PROMPT_LAYOUT_ANALYSIS,
+            { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_LAYOUT, validateResult: assertLayoutInvokeResult }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
+          modelTrace.layout_analysis = r.model;
+          layoutData = validateLayoutData(parseJsonResponse(r.content));
+          layoutType = (layoutData.layout_type as string) || undefined;
+          await updateDocumentPage(pageId, { layoutType, layoutMetadata: layoutData } as any);
+        });
       } catch (err: any) {
         const msg = stageErrorMessage(err);
         stagesFailed.push("layout_analysis");
@@ -2877,15 +2901,17 @@ export async function retryPageStages(
       : (Array.isArray(page.contentRegions) ? (page.contentRegions as any[]) : []);
     if (stages.includes("bbox_detection")) {
       try {
-        const bboxLayoutCtx = buildLayoutContextForBbox(layoutData, 1);
-        const bboxFullCtx = [surroundingContext, bboxLayoutCtx].filter(Boolean).join("\n\n") || undefined;
-        const content: UserContentPart[] = [rawImgPart, { type: "text", text: "Identify all distinct content regions on this page. Reply with ONLY a JSON object — start with { and end with }." }];
-        const r = await invokeStage("bbox_detection", content, bboxFullCtx, PROMPT_BBOX_DETECTION,
-          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_BBOX, validateResult: assertBboxInvokeResult }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
-        modelTrace.bbox_detection = r.model;
-        const data = parseJsonResponse(r.content);
-        regions = validateBboxRegions(data);
-        await updateDocumentPage(pageId, { contentRegions: regions });
+        await defaultStageLifecycleCoordinator.withHitlStageLease("bbox_detection", async () => {
+          const bboxLayoutCtx = buildLayoutContextForBbox(layoutData, 1);
+          const bboxFullCtx = [surroundingContext, bboxLayoutCtx].filter(Boolean).join("\n\n") || undefined;
+          const content: UserContentPart[] = [rawImgPart, { type: "text", text: "Identify all distinct content regions on this page. Reply with ONLY a JSON object — start with { and end with }." }];
+          const r = await invokeStage("bbox_detection", content, bboxFullCtx, PROMPT_BBOX_DETECTION,
+            { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_BBOX, validateResult: assertBboxInvokeResult }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
+          modelTrace.bbox_detection = r.model;
+          const data = parseJsonResponse(r.content);
+          regions = validateBboxRegions(data);
+          await updateDocumentPage(pageId, { contentRegions: regions });
+        });
       } catch (err: any) {
         const msg = stageErrorMessage(err);
         stagesFailed.push("bbox_detection");
@@ -2897,6 +2923,7 @@ export async function retryPageStages(
     // ocr_extraction
     if (stages.includes("ocr_extraction")) {
       try {
+        await defaultStageLifecycleCoordinator.activateStage("ocr_extraction", "hitl_interactive");
         const layoutCtx = layoutType
           ? `Reviewed page_layout: ${layoutType}`
           : undefined;
@@ -3020,10 +3047,19 @@ export async function retryPageStages(
       }
     }
 
-    // tabular_extraction
-    if (stages.includes("tabular_extraction")) {
+    // tabular_extraction (explicit or auto-chained when Save+OCR runs on pages with unextracted table regions)
+    const unextractedTableRegions = regions.filter(
+      (r: any) => (r.type === "table" || r.type === "stat_block") && !r.extractedTable,
+    );
+    if (
+      stages.includes("tabular_extraction") ||
+      (stages.includes("ocr_extraction") && unextractedTableRegions.length > 0 && !stagesFailed.includes("ocr_extraction"))
+    ) {
       try {
-        const tableRegions = regions.filter((r: any) => r.type === "table" || r.type === "stat_block");
+        await defaultStageLifecycleCoordinator.activateStage("tabular_extraction", "hitl_interactive");
+        const tableRegions = stages.includes("tabular_extraction")
+          ? regions.filter((r: any) => r.type === "table" || r.type === "stat_block")
+          : unextractedTableRegions;
         const pageNativeText = typeof (page as any).nativeText === "string" && (page as any).nativeText.trim()
           ? (page as any).nativeText.trim()
           : null;
