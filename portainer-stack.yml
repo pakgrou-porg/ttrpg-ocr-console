@@ -36,9 +36,14 @@ services:
   #   2. node dist/index.js — starts the Express + tRPC server
   console:
     # ⚠ IMAGE_TAG must NOT have a "v" prefix — CI strips it from git tags.
-    #   git tag v0.2.32  →  Docker image tag  0.2.32  (correct)
-    #                                          v0.2.32 (does NOT exist / will 500)
-    image: ghcr.io/pakgrou-porg/ttrpg-ocr-console:${IMAGE_TAG:-0.2.32}
+    #   git tag v0.2.122  →  Docker image tag  0.2.122  (correct)
+    #                                           v0.2.122 (does NOT exist / will 500)
+    #
+    # 0.2.122 = Halo QFN Vision provider + Save+OCR retry confidence/timeout fixes
+    #           + on-demand Stage Model Lifecycle Runner (batch ingestion & HITL
+    #             keep-warm leases for kodex-layout-lora / kodex-vision-bbox-detector /
+    #             kodex-tabular-lora / kodex-ocr-lora / kodex-breaks-lora)
+    image: ghcr.io/pakgrou-porg/ttrpg-ocr-console:${IMAGE_TAG:-0.2.122}
     restart: unless-stopped
     ports:
       - "${HOST_PORT:-3000}:3000"
@@ -49,7 +54,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ${PIPELINE_WORKSPACE_HOST:-/opt/ttrpg-workspace}:/app/workspace
+      # NOTE: on Pipboy the real workspace is /home/karlm/kodex (holds page renders,
+      # preprocessed images, and models/loras/*). Override PIPELINE_WORKSPACE_HOST if
+      # deploying elsewhere.
+      - ${PIPELINE_WORKSPACE_HOST:-/home/karlm/kodex}:/app/workspace
     environment:
       NODE_ENV: production
       PORT: "3000"
@@ -92,6 +100,18 @@ services:
 
       # ── Pipeline workspace (mounted volume path inside container) ───────────
       PIPELINE_WORKSPACE: /app/workspace
+
+      # ── On-Demand Stage Model Lifecycle Runner (v0.2.122+) ────────────────
+      # Directory (inside the container) holding the promoted custom stage models:
+      #   kodex-layout-lora, kodex-vision-bbox-detector, kodex-tabular-lora,
+      #   kodex-ocr-lora, kodex-breaks-lora
+      # Defaults to /app/workspace/models/loras (the mounted PIPELINE_WORKSPACE).
+      KODEX_PROMOTED_MODELS_DIR: ${KODEX_PROMOTED_MODELS_DIR:-/app/workspace/models/loras}
+
+      # Optional: URL of a Python GPU worker running
+      #   `python scripts/tuning/stage_lifecycle_runner.py --mode serve`
+      # Leave blank to keep the lifecycle coordinator in-process (Node-side only).
+      KODEX_STAGE_LIFECYCLE_URL: ${KODEX_STAGE_LIFECYCLE_URL:-}
 
       # ── Manus built-in AI APIs (optional — leave blank for self-hosted) ─────
       BUILT_IN_FORGE_API_URL: ${BUILT_IN_FORGE_API_URL:-}
@@ -136,11 +156,13 @@ networks:
 #   SERVICE_ROLE_KEY          Supabase service role JWT (from Supabase stack env)
 #
 # OPTIONAL (defaults shown):
-#   IMAGE_TAG                 0.2.32  ← NO "v" prefix (CI strips it; "v0.x.y" tag does not exist)
+#   IMAGE_TAG                 0.2.122  ← NO "v" prefix (CI strips it; "v0.x.y" tag does not exist)
 #   HOST_PORT                 3000
 #   APP_URL                   http://localhost:3000  (set to public URL for Google OAuth)
 #   ADMIN_EMAIL               (email auto-promoted to admin on every login)
-#   PIPELINE_WORKSPACE_HOST   /opt/ttrpg-workspace  (host path mounted as /app/workspace)
+#   PIPELINE_WORKSPACE_HOST   /home/karlm/kodex  (host path mounted as /app/workspace)
+#   KODEX_PROMOTED_MODELS_DIR       /app/workspace/models/loras  (promoted stage LoRAs / detectors)
+#   KODEX_STAGE_LIFECYCLE_URL       (optional Python GPU worker URL; blank = in-process coordinator)
 #   GOOGLE_CLIENT_ID          (required for Google Drive integration)
 #   GOOGLE_CLIENT_SECRET      (required for Google Drive integration)
 #   GOOGLE_API_KEY            (required for Drive file picker)
