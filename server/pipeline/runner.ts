@@ -2188,10 +2188,11 @@ async function _runJob(jobId: number): Promise<number | null> {
         if (columnCount && columnCount > 1) {
           contextParts.push(`Layout analysis determined this page has ${columnCount} columns (layout_type: ${layoutData.layout_type ?? "body_text"}). Extract text from ALL columns in left-to-right, top-to-bottom reading order — do NOT stop after the first column.`);
         }
+        // Hoisted so the invokeStage call below can forward them to the stage worker.
+        const extractRegions = regions.filter((r: any) =>
+          TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type) || ENVELOPE_CONTENT_TYPES.has(r.type)
+        );
         if (regions.length > 0) {
-          const extractRegions = regions.filter((r: any) =>
-            TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type) || ENVELOPE_CONTENT_TYPES.has(r.type)
-          );
           const skipRegions = regions.filter((r: any) =>
             VISUAL_CONTENT_TYPES.has(r.type) || r.type === "advertisement" || !r.type || r.type === "unknown"
           );
@@ -2225,7 +2226,16 @@ async function _runJob(jobId: number): Promise<number | null> {
           { type: "text", text: "Extract all readable text from this page in reading order. Reply with ONLY a JSON object — start with { and end with }." },
         ];
         const r = await invokeStage("ocr_extraction", ocrContent, regionContext, PROMPT_OCR_EXTRACTION,
-          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_OCR }, { pageId, jobId });
+          {
+            ...JSON_INVOKE_OPTS,
+            fewShotExamples: FEW_SHOT_OCR,
+            // Full page image + reviewed extract regions: the Stage Lifecycle worker
+            // crops each region itself and aggregates per-region results, matching
+            // the bbox-cropped training distribution of kodex-ocr-lora.
+            stageRegions: extractRegions,
+            stageCropRegions: true,
+            stageLifecycleMode: "batch_ingestion",
+          }, { pageId, jobId });
         const data = coerceOcrData(parseJsonResponse(r.content));
         confidenceFromModel = typeof data.confidence === "number" ? data.confidence : null;
 
@@ -2348,7 +2358,16 @@ async function _runJob(jobId: number): Promise<number | null> {
                 { type: "text", text: "Extract this table or stat block with complete accuracy. Reply with ONLY a JSON object — start with { and end with }." },
               ];
               const tabResult = await invokeStage("tabular_extraction", tabContent, regionCtx, PROMPT_TABULAR_EXTRACTION,
-                { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_TABULAR }, { pageId, jobId });
+                {
+                  ...JSON_INVOKE_OPTS,
+                  fewShotExamples: FEW_SHOT_TABULAR,
+                  // Image is ALREADY a single-region crop: pass the region through as
+                  // metadata only (crop_regions=false) so the worker builds the
+                  // training-shaped prompt without re-cropping the crop.
+                  stageRegions: [region],
+                  stageCropRegions: false,
+                  stageLifecycleMode: "batch_ingestion",
+                }, { pageId, jobId });
               tabModels.push(tabResult.model);
               const tabData = parseJsonResponse(tabResult.content);
               if (seq !== undefined && !tabData.region_sequence) (tabData as any).region_sequence = seq;
@@ -2929,10 +2948,11 @@ export async function retryPageStages(
           : undefined;
         let regionCtx: string | undefined;
         let hasOnlyVisualSkipRegions = false;
+        // Hoisted so the invokeStage call below can forward them to the stage worker.
+        const extractRegions = regions.filter((r: any) =>
+          TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type) || ENVELOPE_CONTENT_TYPES.has(r.type)
+        );
         if (regions.length > 0) {
-          const extractRegions = regions.filter((r: any) =>
-            TEXT_CONTENT_TYPES.has(r.type) || TABULAR_CONTENT_TYPES.has(r.type) || ENVELOPE_CONTENT_TYPES.has(r.type)
-          );
           const skipRegions = regions.filter((r: any) =>
             VISUAL_CONTENT_TYPES.has(r.type) || r.type === "advertisement" || !r.type || r.type === "unknown"
           );
@@ -2970,7 +2990,15 @@ export async function retryPageStages(
           text: "Extract all readable text from this page in reading order. Use reviewed page_layout and content_regions from context as authoritative HITL corrections. If regions are present, process them in sequence order, then include any remaining readable text outside the boxes. Reply with ONLY a JSON object - start with { and end with }.",
         }];
         const r = await invokeStage("ocr_extraction", content, fullContext, PROMPT_OCR_EXTRACTION,
-          { ...JSON_INVOKE_OPTS, fewShotExamples: FEW_SHOT_OCR }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
+          {
+            ...JSON_INVOKE_OPTS,
+            fewShotExamples: FEW_SHOT_OCR,
+            // HITL retry: full page + the reviewer's extract regions, so the worker
+            // reproduces the bbox-cropped inference kodex-ocr-lora was trained on.
+            stageRegions: extractRegions,
+            stageCropRegions: true,
+            stageLifecycleMode: "hitl_interactive",
+          }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
         modelTrace.ocr_extraction = r.model;
         console.log(`[Pipeline] Page ${pageId} retry ocr_extraction: model=${r.model} durationMs=${r.durationMs} raw=${JSON.stringify(r.content.slice(0, 400))}`);
         const data = coerceOcrData(parseRetryOcrResponse(r.content));

@@ -114,6 +114,26 @@ export interface InvokeOptions {
   overrideBody?: Record<string, unknown>;
   /** Optional semantic validation after a provider returns content. */
   validateResult?: (result: StageInvokeResult) => void;
+  /**
+   * Reviewed content regions forwarded to the Stage Lifecycle GPU worker so it can
+   * perform the same bbox-cropped inference the adapter was trained on.
+   *
+   * Semantics depend on `stageCropRegions`:
+   *   - `true`  -> the supplied image is the FULL PAGE; the worker crops each
+   *                region itself (pad 1.2%) and aggregates the per-region results.
+   *   - `false` -> the supplied image is ALREADY a single region crop; the regions
+   *                array carries metadata only (type / sequence / bbox) so the
+   *                worker can build the training-shaped prompt.
+   *
+   * Ignored by ordinary HTTP providers (Asus / Halo / OpenRouter).
+   */
+  stageRegions?: any[];
+  /** Layout metadata (columns, layout_type, etc.) forwarded to the stage worker. */
+  stageLayoutMetadata?: Record<string, unknown>;
+  /** Whether the worker should crop `stageRegions` out of the supplied image. */
+  stageCropRegions?: boolean;
+  /** Lifecycle mode forwarded to the worker (batch_ingestion | hitl_interactive). */
+  stageLifecycleMode?: "batch_ingestion" | "hitl_interactive";
 }
 
 type ProviderCandidate = {
@@ -236,6 +256,22 @@ async function buildProviderCall(
   if (configuredModel) body.model = configuredModel;
   if (inscription.llmSettings) Object.assign(body, inscription.llmSettings);
   if (options?.overrideBody) Object.assign(body, options.overrideBody);
+
+  // ── Stage Lifecycle worker pass-through ────────────────────────────────────
+  // Forward reviewed regions / layout metadata so the GPU worker reproduces the
+  // bbox-cropped inference the adapter was trained on. Ordinary OpenAI-compatible
+  // providers (Asus / Halo / OpenRouter) ignore these extra top-level keys.
+  if (options?.stageRegions && Array.isArray(options.stageRegions) && options.stageRegions.length > 0) {
+    body.regions = options.stageRegions;
+    body.crop_regions = options.stageCropRegions ?? false;
+  }
+  if (options?.stageLayoutMetadata && Object.keys(options.stageLayoutMetadata).length > 0) {
+    body.layout_metadata = options.stageLayoutMetadata;
+  }
+  if (options?.stageLifecycleMode) {
+    body.lifecycle_mode = options.stageLifecycleMode;
+  }
+
   // Strip non-chat internal metadata keys before sending to OpenAI-compatible /chat/completions
   for (const internalKey of ["lora_adapter", "vllm_max_lora_rank", "cloud_teacher_model", "dimensions"]) {
     delete body[internalKey];

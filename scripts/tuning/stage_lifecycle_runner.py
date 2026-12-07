@@ -769,9 +769,31 @@ class StageModelLifecycleManager:
             pil_img.thumbnail(spec.image_size, Image.Resampling.LANCZOS)
             images.append(pil_img)
 
+        # Metadata-only pass-through: the caller already cropped the image to a
+        # single region (crop_regions=false), so we do NOT crop again. We still
+        # prepend the region descriptor so the adapter sees the same
+        # "Region #N (type) bbox=..." prompt shape it was trained on.
+        effective_prompt = prompt_text
+        if isinstance(regions, list) and len(regions) == 1:
+            reg = regions[0] or {}
+            rtype = str(reg.get("type") or "text")
+            seq = reg.get("sequence")
+            bbox = reg.get("bbox") or {}
+            if bbox:
+                effective_prompt = (
+                    f"Region #{seq if seq is not None else 1} ({rtype}) bbox={json.dumps(bbox)}.\n"
+                    f"{prompt_text}"
+                ).strip()
+
+        layout_meta = payload.get("layout_metadata")
+        if isinstance(layout_meta, dict) and layout_meta:
+            effective_prompt = (
+                f"Page layout: {json.dumps(layout_meta)}\n{effective_prompt}"
+            ).strip()
+
         raw_out = self._generate_vlm_text(
             spec,
-            prompt_text,
+            effective_prompt,
             system_prompt,
             images,
             max_new_tokens=int(payload.get("max_tokens") or spec.default_max_new_tokens),
