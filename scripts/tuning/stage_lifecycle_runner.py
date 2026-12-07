@@ -55,6 +55,20 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+# Canonical prompt the kodex-ocr-lora adapter was trained with. Using anything else
+# (e.g. the pipeline's full-page OCR system prompt) makes the LoRA echo the prompt
+# text back into the transcribed output.
+try:
+    from build_cropped_ocr_dataset import CROPPED_OCR_SYSTEM_PROMPT  # type: ignore
+except Exception:  # pragma: no cover - fallback keeps the worker importable standalone
+    CROPPED_OCR_SYSTEM_PROMPT = (
+        "You are the Region OCR & Transcription specialist for Evos' Infinite Kodex, a tabletop RPG "
+        "archival pipeline. Transcribe the provided cropped page region into structured JSON with a "
+        "`content_blocks` array (`[{\"block_type\": \"heading|subheading|paragraph|list|callout|sidebar|caption|quote|rule_term\", \"text\": \"...\"}]`). "
+        "Preserve all canonical TTRPG abbreviations (AC, HP, THAC0, STR, DEX, CON, INT, WIS, CHA, CR, XP, DC) "
+        "and dice notation (d4, d6, d8, d10, d12, d20, d100) verbatim. Reply with ONLY valid JSON."
+    )
+
 
 def _default_models_root() -> Path:
     env_dir = os.environ.get("KODEX_PROMOTED_MODELS_DIR")
@@ -771,30 +785,27 @@ class StageModelLifecycleManager:
 
         # Metadata-only pass-through: the caller already cropped the image to a
         # single region (crop_regions=false), so we do NOT crop again. We still
-        # prepend the region descriptor so the adapter sees the same
-        # "Region #N (type) bbox=..." prompt shape it was trained on.
+        # rebuild the canonical per-region training prompt so the adapter sees
+        # exactly the prompt shape it was trained on.
         effective_prompt = prompt_text
+        effective_system = system_prompt
         if isinstance(regions, list) and len(regions) == 1:
             reg = regions[0] or {}
             rtype = str(reg.get("type") or "text")
-            seq = reg.get("sequence")
             bbox = reg.get("bbox") or {}
             if bbox:
                 effective_prompt = (
-                    f"Region #{seq if seq is not None else 1} ({rtype}) bbox={json.dumps(bbox)}.\n"
-                    f"{prompt_text}"
-                ).strip()
-
-        layout_meta = payload.get("layout_metadata")
-        if isinstance(layout_meta, dict) and layout_meta:
-            effective_prompt = (
-                f"Page layout: {json.dumps(layout_meta)}\n{effective_prompt}"
-            ).strip()
+                    f"Transcribe all text inside this cropped `{rtype}` region "
+                    f"(bbox x={bbox.get('x')}% y={bbox.get('y')}% w={bbox.get('w')}% h={bbox.get('h')}%) "
+                    f"into `content_blocks` JSON."
+                )
+                if spec.stage == "ocr_extraction":
+                    effective_system = CROPPED_OCR_SYSTEM_PROMPT
 
         raw_out = self._generate_vlm_text(
             spec,
             effective_prompt,
-            system_prompt,
+            effective_system,
             images,
             max_new_tokens=int(payload.get("max_tokens") or spec.default_max_new_tokens),
         )
@@ -804,6 +815,82 @@ class StageModelLifecycleManager:
             parsed = json.loads(raw_out[start : end + 1]) if start >= 0 and end > start else {"raw": raw_out}
         except Exception:
             parsed = {"raw": raw_out}
+
+        # Unwrap / salvage a malformed response. Two observed shapes:
+        #   {"raw": "{...valid json...}"}          -> double-encoded, just unwrap
+        #   {"raw": "{...truncated json..."}       -> model hit max_tokens mid-table
+        # Consumers read content_blocks at the top level, so leaving either case
+        # wrapped silently drops the whole region's text. For the truncated case we
+        # recover every COMPLETE block object and discard only the partial tail.
+        if (
+            isinstance(parsed, dict)
+            and set(parsed.keys()) == {"raw"}
+            and isinstance(parsed["raw"], str)
+        ):
+            inner = parsed["raw"]
+            s = inner.find("{")
+            e = inner.rfind("}")
+            unwrapped = None
+            if s >= 0 and e > s:
+                try:
+                    cand = json.loads(inner[s : e + 1])
+                    if isinstance(cand, dict):
+                        unwrapped = cand
+                except Exception:
+                    unwrapped = None
+            if unwrapped is None:
+                # Salvage complete blocks from truncated JSON.
+                marker = inner.find('"content_blocks"')
+                if marker >= 0:
+                    arr = inner.find("[", marker)
+                    if arr >= 0:
+                        salvaged: List[Dict[str, Any]] = []
+                        i = arr + 1
+                        depth = 0
+                        start_obj = -1
+                        in_str = False
+                        esc = False
+                        while i < len(inner):
+                            ch = inner[i]
+                            if in_str:
+                                if esc:
+                                    esc = False
+                                elif ch == "\\":
+                                    esc = True
+                                elif ch == '"':
+                                    in_str = False
+                            else:
+                                if ch == '"':
+                                    in_str = True
+                                elif ch == "{":
+                                    if depth == 0:
+                                        start_obj = i
+                                    depth += 1
+                                elif ch == "}":
+                                    depth -= 1
+                                    if depth == 0 and start_obj >= 0:
+                                        try:
+                                            obj = json.loads(inner[start_obj : i + 1])
+                                            if isinstance(obj, dict) and str(obj.get("text") or "").strip():
+                                                salvaged.append(obj)
+                                        except Exception:
+                                            pass
+                                        start_obj = -1
+                                elif ch == "]" and depth == 0:
+                                    break
+                            i += 1
+                        if salvaged:
+                            unwrapped = {
+                                "content_blocks": salvaged,
+                                "reading_order_verified": False,
+                                "truncated": True,
+                            }
+                            print(
+                                f"[StageLifecycleRunner] Salvaged {len(salvaged)} complete "
+                                f"content_blocks from truncated {spec.stage} output"
+                            )
+            if unwrapped is not None:
+                parsed = unwrapped
         return parsed
 
     def _run_cropped_regions_vlm(
@@ -831,13 +918,17 @@ class StageModelLifecycleManager:
             crop.thumbnail(spec.image_size, Image.Resampling.LANCZOS)
 
             reg_prompt = (
-                f"Region #{seq} ({rtype}) bbox={json.dumps(bbox)}.\n"
-                f"{prompt_text}"
-            ).strip()
+                f"Transcribe all text inside this cropped `{rtype}` region "
+                f"(bbox x={bbox.get('x')}% y={bbox.get('y')}% w={bbox.get('w')}% h={bbox.get('h')}%) "
+                f"into `content_blocks` JSON."
+            )
+            # Use the canonical CROPPED_OCR_SYSTEM_PROMPT the adapter was trained
+            # with, NOT the pipeline's full-page OCR system prompt. Mismatched
+            # system prompts make the LoRA echo the prompt text back into output.
             raw_out = self._generate_vlm_text(
                 spec,
                 reg_prompt,
-                system_prompt,
+                CROPPED_OCR_SYSTEM_PROMPT,
                 [crop],
                 max_new_tokens=spec.default_max_new_tokens,
             )
@@ -914,11 +1005,20 @@ def serve_http(manager: StageModelLifecycleManager, host: str, port: int) -> Non
     class Handler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
             raw = json.dumps(obj).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                # Client hung up before we finished writing (typical when a long
+                # stage request outlives the caller's timeout). Non-fatal: log one
+                # line instead of a traceback.
+                print(
+                    f"[StageLifecycleRunner] Client disconnected before response "
+                    f"({self.command} {self.path}, code {code}) — ignored."
+                )
 
         def do_GET(self) -> None:
             if self.path in ("/health", "/lifecycle/status"):

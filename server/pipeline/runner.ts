@@ -2225,18 +2225,66 @@ async function _runJob(jobId: number): Promise<number | null> {
           ocrImgPart,
           { type: "text", text: "Extract all readable text from this page in reading order. Reply with ONLY a JSON object — start with { and end with }." },
         ];
-        const r = await invokeStage("ocr_extraction", ocrContent, regionContext, PROMPT_OCR_EXTRACTION,
-          {
-            ...JSON_INVOKE_OPTS,
-            fewShotExamples: FEW_SHOT_OCR,
-            // Full page image + reviewed extract regions: the Stage Lifecycle worker
-            // crops each region itself and aggregates per-region results, matching
-            // the bbox-cropped training distribution of kodex-ocr-lora.
-            stageRegions: extractRegions,
-            stageCropRegions: true,
-            stageLifecycleMode: "batch_ingestion",
-          }, { pageId, jobId });
-        const data = coerceOcrData(parseJsonResponse(r.content));
+        // Per-region cropped OCR: one bounded worker call per region (each a few
+        // seconds) instead of a single multi-region call. A 9-region page cropped
+        // server-side measured ~350s, which blows the 240s per-attempt fetch
+        // timeout and trips the circuit breaker. Mirrors the tabular loop below.
+        let r: any;
+        let data: Record<string, unknown>;
+        if (extractRegions.length > 0) {
+          const mergedBlocks: any[] = [];
+          const confidences: number[] = [];
+          let lastResult: any = null;
+          for (const region of extractRegions) {
+            try {
+              const cropPart = await cropRegionImage(pagePath, region.bbox);
+              const regionContent: UserContentPart[] = [
+                cropPart,
+                { type: "text", text: "Extract all readable text from this page in reading order. Reply with ONLY a JSON object — start with { and end with }." },
+              ];
+              const rr = await invokeStage("ocr_extraction", regionContent, regionContext, PROMPT_OCR_EXTRACTION,
+                {
+                  ...JSON_INVOKE_OPTS,
+                  fewShotExamples: FEW_SHOT_OCR,
+                  stageRegions: [region],
+                  stageCropRegions: false,
+                  stageLifecycleMode: "batch_ingestion",
+                }, { pageId, jobId });
+              lastResult = rr;
+              const rd = parseJsonResponse(rr.content);
+              const blocks = Array.isArray((rd as any).content_blocks) ? (rd as any).content_blocks : [];
+              for (const b of blocks) {
+                if (b && typeof b === "object" && String((b as any).text ?? "").trim()) {
+                  mergedBlocks.push({
+                    ...(b as any),
+                    region_sequence: (region as any).sequence ?? mergedBlocks.length + 1,
+                  });
+                }
+              }
+              if (typeof (rd as any).confidence === "number") confidences.push((rd as any).confidence);
+            } catch (regionErr: any) {
+              if (isConfigError(regionErr)) throw regionErr;
+              console.warn(`[Pipeline] Job ${jobId} p${pageNum} ocr_extraction region: ${regionErr.message}`);
+            }
+          }
+          if (!lastResult) throw new Error("all cropped OCR region calls failed");
+          r = lastResult;
+          data = coerceOcrData({
+            content_blocks: mergedBlocks,
+            confidence: confidences.length
+              ? Math.round(confidences.reduce((a, b) => a + b, 0) / confidences.length)
+              : undefined,
+            reading_order_verified: true,
+          } as any);
+        } else {
+          r = await invokeStage("ocr_extraction", ocrContent, regionContext, PROMPT_OCR_EXTRACTION,
+            {
+              ...JSON_INVOKE_OPTS,
+              fewShotExamples: FEW_SHOT_OCR,
+              stageLifecycleMode: "batch_ingestion",
+            }, { pageId, jobId });
+          data = coerceOcrData(parseJsonResponse(r.content));
+        }
         confidenceFromModel = typeof data.confidence === "number" ? data.confidence : null;
 
         if (confidenceFromModel === null) {
@@ -2989,19 +3037,68 @@ export async function retryPageStages(
           type: "text",
           text: "Extract all readable text from this page in reading order. Use reviewed page_layout and content_regions from context as authoritative HITL corrections. If regions are present, process them in sequence order, then include any remaining readable text outside the boxes. Reply with ONLY a JSON object - start with { and end with }.",
         }];
-        const r = await invokeStage("ocr_extraction", content, fullContext, PROMPT_OCR_EXTRACTION,
-          {
-            ...JSON_INVOKE_OPTS,
-            fewShotExamples: FEW_SHOT_OCR,
-            // HITL retry: full page + the reviewer's extract regions, so the worker
-            // reproduces the bbox-cropped inference kodex-ocr-lora was trained on.
-            stageRegions: extractRegions,
-            stageCropRegions: true,
-            stageLifecycleMode: "hitl_interactive",
-          }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
+        // Per-region cropped OCR (same rationale as the batch path): one bounded
+        // worker call per region keeps each request well under the 240s
+        // per-attempt fetch timeout. A single multi-region call measured ~350s
+        // for 9 regions, which timed out and tripped the provider circuit breaker.
+        let r: any;
+        let data: Record<string, unknown>;
+        if (extractRegions.length > 0) {
+          const mergedBlocks: any[] = [];
+          const confidences: number[] = [];
+          let lastResult: any = null;
+          for (const region of extractRegions) {
+            try {
+              const cropPart = await cropRegionImage(ocrImgPath, region.bbox);
+              const regionContent: UserContentPart[] = [
+                cropPart,
+                { type: "text", text: "Extract all readable text from this page in reading order. Reply with ONLY a JSON object — start with { and end with }." },
+              ];
+              const rr = await invokeStage("ocr_extraction", regionContent, fullContext, PROMPT_OCR_EXTRACTION,
+                {
+                  ...JSON_INVOKE_OPTS,
+                  fewShotExamples: FEW_SHOT_OCR,
+                  stageRegions: [region],
+                  stageCropRegions: false,
+                  stageLifecycleMode: "hitl_interactive",
+                }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
+              lastResult = rr;
+              const rd = parseRetryOcrResponse(rr.content);
+              const blocks = Array.isArray((rd as any).content_blocks) ? (rd as any).content_blocks : [];
+              for (const b of blocks) {
+                if (b && typeof b === "object" && String((b as any).text ?? "").trim()) {
+                  mergedBlocks.push({
+                    ...(b as any),
+                    region_sequence: (region as any).sequence ?? mergedBlocks.length + 1,
+                  });
+                }
+              }
+              if (typeof (rd as any).confidence === "number") confidences.push((rd as any).confidence);
+            } catch (regionErr: any) {
+              if (isConfigError(regionErr)) throw regionErr;
+              console.warn(`[Pipeline] Page ${pageId} retry ocr_extraction region: ${regionErr.message}`);
+            }
+          }
+          if (!lastResult) throw new Error("all cropped OCR region calls failed");
+          r = lastResult;
+          data = coerceOcrData({
+            content_blocks: mergedBlocks,
+            confidence: confidences.length
+              ? Math.round(confidences.reduce((a, b) => a + b, 0) / confidences.length)
+              : undefined,
+            reading_order_verified: true,
+          } as any);
+        } else {
+          r = await invokeStage("ocr_extraction", content, fullContext, PROMPT_OCR_EXTRACTION,
+            {
+              ...JSON_INVOKE_OPTS,
+              fewShotExamples: FEW_SHOT_OCR,
+              stageLifecycleMode: "hitl_interactive",
+            }, { pageId, jobId: doc?.ingestionJobId ?? undefined });
+          data = coerceOcrData(parseRetryOcrResponse(r.content));
+        }
         modelTrace.ocr_extraction = r.model;
         console.log(`[Pipeline] Page ${pageId} retry ocr_extraction: model=${r.model} durationMs=${r.durationMs} raw=${JSON.stringify(r.content.slice(0, 400))}`);
-        const data = coerceOcrData(parseRetryOcrResponse(r.content));
         let retryConfidence = typeof data.confidence === "number" ? data.confidence : null;
         if (retryConfidence === null) {
           const m = r.content.match(/"confidence"\s*:\s*(\d+)/);
