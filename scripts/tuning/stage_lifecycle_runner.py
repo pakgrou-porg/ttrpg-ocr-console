@@ -616,18 +616,112 @@ class StageModelLifecycleManager:
             }
         return {"structural_breaks": [], "continuity": {"continues_from_previous": True, "continues_ onto_next": True}}
 
+    # ── Rotation sweep for bbox detection ─────────────────────────────────
+    # RT-DETR returns ZERO regions on a rotated page (measured: 4 regions at
+    # 0deg, 0 regions at 90deg, returning in 0.2s). The OCR model itself is
+    # rotation-tolerant, so the detector is the only stage that breaks. We sweep
+    # 0/90/180/270 and stop as soon as the detector finds anything, then map the
+    # boxes back into the ORIGINAL page coordinate frame so downstream cropping
+    # and persistence need no rotation awareness at all.
+    ROTATION_SWEEP_DEGREES: Tuple[int, ...] = (0, 90, 180, 270)
+
+    @staticmethod
+    def _boxes_to_original_frame(
+        regions: List[Dict[str, Any]],
+        rot: int,
+    ) -> List[Dict[str, Any]]:
+        """Map percent bboxes detected on a clockwise-rotated page back to the
+        unrotated page's percent frame. Coordinates are 0-100 percentages."""
+        if rot == 0:
+            return regions
+        out: List[Dict[str, Any]] = []
+        for reg in regions:
+            bb = reg.get("bbox") or {}
+            xr = float(bb.get("x", 0.0))
+            yr = float(bb.get("y", 0.0))
+            wr = float(bb.get("w", 0.0))
+            hr = float(bb.get("h", 0.0))
+
+            if rot == 90:
+                x, y, w, h = yr, 100.0 - (xr + wr), hr, wr
+            elif rot == 180:
+                x, y, w, h = 100.0 - (xr + wr), 100.0 - (yr + hr), wr, hr
+            elif rot == 270:
+                x, y, w, h = 100.0 - (yr + hr), xr, hr, wr
+            else:
+                x, y, w, h = xr, yr, wr, hr
+
+            x = round(max(0.0, min(99.2, x)), 1)
+            y = round(max(0.0, min(99.2, y)), 1)
+            w = round(max(0.6, min(100.0 - x, w)), 1)
+            h = round(max(0.6, min(100.0 - y, h)), 1)
+            out.append({**reg, "bbox": {"x": x, "y": y, "w": w, "h": h}})
+        return out
+
     def _run_vision_bbox_detector(
         self,
         spec: StageModelSpec,
         payload: Dict[str, Any],
     ) -> Dict[str, Any]:
-        import torch
-        import torchvision.ops as tv_ops
-
         image_src = payload.get("image") or payload.get("image_path") or payload.get("image_base64")
         if not image_src:
             raise ValueError("bbox_detection requires `image`, `image_path`, or `image_base64`")
         pil_img = load_pil_image(image_src)
+
+        # min_regions: sweep until we find at least this many boxes. Default 1
+        # means we only sweep on a total miss — the unambiguous trigger.
+        min_regions = int(payload.get("min_regions") or 1)
+        sweep_enabled = payload.get("rotation_sweep", True)
+
+        attempts: List[Dict[str, Any]] = []
+        rotations = self.ROTATION_SWEEP_DEGREES if sweep_enabled else (0,)
+
+        for rot in rotations:
+            im = pil_img.rotate(-rot, expand=True, fillcolor=(255, 255, 255)) if rot else pil_img
+            regs = self._detect_regions_once(spec, im)
+            attempts.append({"rotation": rot, "regions_found": len(regs)})
+            if len(regs) >= min_regions:
+                mapped = self._boxes_to_original_frame(regs, rot)
+                mapped.sort(key=detector_reading_order_sort_key)
+                for seq_i, pr in enumerate(mapped, 1):
+                    pr["sequence"] = seq_i
+                result: Dict[str, Any] = {"regions": mapped}
+                if rot:
+                    result["rotation_applied"] = rot
+                    result["deskew_required"] = True
+                result["rotation_sweep"] = {
+                    "attempts": attempts,
+                    "accepted_rotation": rot,
+                    "swept": len(attempts) > 1,
+                }
+                if rot:
+                    print(
+                        f"[StageLifecycleRunner] bbox_detection found {len(mapped)} regions after "
+                        f"{rot}deg rotation (attempts: {[a['regions_found'] for a in attempts]})"
+                    )
+                return result
+
+        print(
+            f"[StageLifecycleRunner] bbox_detection found no regions at any rotation "
+            f"(attempts: {[a['regions_found'] for a in attempts]})"
+        )
+        return {
+            "regions": [],
+            "rotation_sweep": {
+                "attempts": attempts,
+                "accepted_rotation": None,
+                "swept": len(attempts) > 1,
+            },
+        }
+
+    def _detect_regions_once(
+        self,
+        spec: StageModelSpec,
+        pil_img: Image.Image,
+    ) -> List[Dict[str, Any]]:
+        import torch
+        import torchvision.ops as tv_ops
+
         device = next(self._model.parameters()).device
         id2label = getattr(self._model.config, "id2label", None) or CANONICAL_DETECTOR_LABELS
 
@@ -683,7 +777,7 @@ class StageModelLifecycleManager:
         page_regs.sort(key=detector_reading_order_sort_key)
         for seq_i, pr in enumerate(page_regs, 1):
             pr["sequence"] = seq_i
-        return {"regions": page_regs}
+        return page_regs
 
     def _generate_vlm_text(
         self,
