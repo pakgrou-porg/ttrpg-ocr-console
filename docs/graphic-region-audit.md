@@ -138,6 +138,15 @@ The ad/map/sidebar gaps have nothing to retag. They require ingesting periodical
 issues, prioritising ad-heavy sections (back covers, centre spreads, indexer
 advertisements) and map-bearing modules.
 
+## Decision (2026-12-08)
+
+**Deferred for a future retrain:** the `stat_block` retag-and-retrain path. Kept as
+an option, not scheduled.
+
+**Chosen now:** ingest and review additional periodical content to build up
+`advertisement`, `map`, and `sidebar` training material.
+
+
 
 ## Reproducing
 
