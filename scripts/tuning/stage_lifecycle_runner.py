@@ -215,6 +215,39 @@ ADAPTER_ID_TO_STAGE: Dict[str, str] = {
 }
 
 
+# ── Model residency policy ────────────────────────────────────────────────
+# Base model families that stay resident and are NEVER evicted. The RT-DETR
+# detector is only ~164 MB but costs ~4.9s to load and ~0.6s to unload, and it
+# alternates with the Gemma layout model on every page -- measured at ~35.6s of
+# pure lifecycle overhead per layout<->bbox cycle. Pinning it removes that cost
+# for ~1% of VRAM.
+PINNED_BASE_FAMILIES: Tuple[str, ...] = ("rtdetrv2_detector",)
+
+# Max number of base families kept resident at once. 2 covers the layout+bbox
+# pair (Gemma ~10.4 GB + RT-DETR ~0.16 GB) inside a 16 GB card. Raise if you
+# have headroom to also keep the Qwen family warm.
+RESIDENT_FAMILY_BUDGET: int = int(os.environ.get("KODEX_RESIDENT_FAMILY_BUDGET", "2"))
+
+# Refuse to load another family while free VRAM is below this. Guards against
+# OOM as residents accumulate.
+RESIDENT_VRAM_FLOOR_MB: float = float(os.environ.get("KODEX_VRAM_FLOOR_MB", "1024"))
+
+# Vision/text sequence length for VLM loads. Was hardcoded 4096; actual stage
+# work is ~1024 tokens, so 4096 over-provisioned the KV cache. Lowering it
+# shrinks the resident footprint and shortens cold load.
+VLM_MAX_SEQ_LENGTH: int = int(os.environ.get("KODEX_VLM_MAX_SEQ_LENGTH", "1024"))
+
+
+def get_total_vram_mb() -> float:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / (1024 * 1024)
+    except Exception:
+        pass
+    return 0.0
+
+
 def get_vram_stats_mb() -> Dict[str, float]:
     try:
         import torch
@@ -294,11 +327,23 @@ class StageModelLifecycleManager:
         self.last_used_at: Optional[float] = None
         self.idle_ttl_sec: int = 0
 
-        # Loaded runtime objects
+        # Loaded runtime objects.
+        # `_model` / `_processor` remain the ACTIVE pointers so the ~30 inference
+        # call sites are unchanged. `_residents` is the registry of base families
+        # kept warm so switching between different-base stages no longer forces
+        # unload + cold reload.
         self._model: Any = None
         self._processor: Any = None
         self._loaded_base_family: Optional[str] = None
         self._loaded_adapters: set[str] = set()
+
+        # base_family -> {"model", "processor", "adapters", "last_used", "vram_mb"}
+        self._residents: Dict[str, Dict[str, Any]] = {}
+        self._pinned_families: set[str] = set(PINNED_BASE_FAMILIES)
+
+        # Lock-free status mirror, refreshed whenever status() runs under the lock.
+        self._status_cache: Dict[str, Any] = {}
+        self._status_cached_at: float = 0.0
 
         self.transitions: List[LifecycleTransitionEvent] = []
         self._stop_watchdog = threading.Event()
@@ -377,6 +422,68 @@ class StageModelLifecycleManager:
         fallback = REPO_ROOT / "runs" / "promoted" / spec.adapter_id
         return fallback
 
+    # ── Residency helpers ─────────────────────────────────────────────────
+    def _register_resident(self, family: Optional[str]) -> None:
+        """Park the currently-active model into the residency registry so it can
+        be restored later without a reload."""
+        if not family or self._model is None or self.dry_run:
+            return
+        existing = self._residents.get(family, {})
+        adapters = set(existing.get("adapters") or set()) | set(self._loaded_adapters)
+        self._residents[family] = {
+            "model": self._model,
+            "processor": self._processor,
+            "adapters": adapters,
+            "last_used": time.time(),
+            "vram_mb": get_vram_stats_mb()["allocated_mb"],
+        }
+
+    def _evict_to_make_room(self, incoming_family: str) -> List[str]:
+        """Evict non-pinned residents until the family budget and VRAM floor are
+        satisfied. Returns the families evicted. Never evicts a pinned family,
+        and never evicts the incoming family itself."""
+        evicted: List[str] = []
+        total = get_total_vram_mb()
+
+        def over_budget() -> bool:
+            if len(self._residents) + 1 > RESIDENT_FAMILY_BUDGET:
+                return True
+            if total > 0:
+                stats = get_vram_stats_mb()
+                free = total - stats["reserved_mb"]
+                if free < RESIDENT_VRAM_FLOOR_MB:
+                    return True
+            return False
+
+        # LRU among evictable families
+        evictable = sorted(
+            (f for f in self._residents if f not in self._pinned_families and f != incoming_family),
+            key=lambda f: self._residents[f].get("last_used", 0.0),
+        )
+        for fam in evictable:
+            if not over_budget():
+                break
+            res = self._residents.pop(fam, None)
+            if res is None:
+                continue
+            try:
+                del res["model"]
+                del res["processor"]
+            except Exception:
+                pass
+            evicted.append(fam)
+            try:
+                import torch
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+        return evicted
+
+    def resident_families(self) -> List[str]:
+        return sorted(self._residents.keys())
+
     def activate(
         self,
         stage: str,
@@ -439,24 +546,139 @@ class StageModelLifecycleManager:
                 )
                 return self.status()
 
-            # Case 3: Different base model family is currently loaded -> deactivate first
+            # Case 3: Target base family is ALREADY RESIDENT -> restore the active
+            # pointers instead of loading. This is what removes the ~35.6s per
+            # layout<->bbox cycle: switching back to a family we parked earlier
+            # costs microseconds instead of a cold load.
+            target_family = spec.base_model_family
+            if not self.dry_run and target_family in self._residents:
+                res = self._residents[target_family]
+                self._model = res["model"]
+                self._processor = res["processor"]
+                self._loaded_base_family = target_family
+                self._loaded_adapters = set(res.get("adapters") or set())
+                res["last_used"] = time.time()
+                if spec.execution_kind == "vlm_lora" and spec.adapter_id not in self._loaded_adapters:
+                    self._hot_swap_peft_adapter(spec, self.resolve_adapter_path(spec))
+                    self._loaded_adapters.add(spec.adapter_id)
+                    res["adapters"] = set(self._loaded_adapters)
+                self.active_stage = stage
+                self.active_spec = spec
+                self.active_mode = mode
+                self.last_used_at = time.time()
+                self.idle_ttl_sec = (
+                    idle_ttl_sec
+                    if idle_ttl_sec is not None
+                    else (spec.hitl_keep_warm_ttl_sec if mode == "hitl_interactive" else 0)
+                )
+                dur_ms = round((time.time() - t0) * 1000.0, 2)
+                self.transitions.append(
+                    LifecycleTransitionEvent(
+                        timestamp=time.time(),
+                        action="resident_reuse",
+                        stage=stage,
+                        adapter_id=spec.adapter_id,
+                        base_model_family=target_family,
+                        mode=mode,
+                        duration_ms=dur_ms,
+                        vram_before_mb=vram_before,
+                        vram_after_mb=get_vram_stats_mb()["allocated_mb"],
+                    )
+                )
+                return self.status()
+
+            # Case 4: Genuinely new base family. PARK the current model as a
+            # resident instead of discarding it, and only evict when the family
+            # budget or VRAM floor actually demands it.
             if self._model is not None:
-                self.deactivate(reason="stage_switch_unload")
+                self._register_resident(self._loaded_base_family)
+                evicted = self._evict_to_make_room(target_family)
+                if evicted:
+                    print(
+                        f"[StageLifecycleRunner] Evicted resident base families "
+                        f"{evicted} to load {target_family}"
+                    )
+                self._model = None
+                self._processor = None
+                self._loaded_base_family = None
+                self._loaded_adapters = set()
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
                 vram_before = get_vram_stats_mb()["allocated_mb"]
 
-            # Load new stage model
+            # Load new stage model.
+            # The static VRAM floor cannot predict how big the incoming family is,
+            # and on a 16 GB card the three families do NOT reliably co-reside
+            # (measured: with the Qwen family resident first, only ~10.9 GB is
+            # free and the ~11 GB Gemma layout model will not fit). So treat a
+            # fit failure as recoverable: evict the LRU non-pinned resident and
+            # retry, instead of surfacing a hard 500 to the pipeline.
             adapter_dir = self.resolve_adapter_path(spec)
-            if self.dry_run:
-                self._model = {"dry_run_model": spec.adapter_id}
-                self._processor = {"dry_run_processor": spec.adapter_id}
-            elif spec.execution_kind == "vision_detector_2d":
-                self._load_vision_detector(spec, adapter_dir)
-            else:
-                self._load_vlm_lora(spec, adapter_dir)
+            attempt = 0
+            while True:
+                attempt += 1
+                try:
+                    if self.dry_run:
+                        self._model = {"dry_run_model": spec.adapter_id}
+                        self._processor = {"dry_run_processor": spec.adapter_id}
+                    elif spec.execution_kind == "vision_detector_2d":
+                        self._load_vision_detector(spec, adapter_dir)
+                    else:
+                        self._load_vlm_lora(spec, adapter_dir)
+                    break
+                except Exception as load_err:
+                    msg = str(load_err).lower()
+                    is_oom = any(
+                        k in msg
+                        for k in (
+                            "does not fit in gpu memory",
+                            "out of memory",
+                            "cuda out of memory",
+                            "not enough memory",
+                            "cublas_status_alloc_failed",
+                        )
+                    )
+                    victims = [
+                        f
+                        for f in self._residents
+                        if f not in self._pinned_families and f != spec.base_model_family
+                    ]
+                    if not (is_oom and victims and attempt <= len(victims)):
+                        raise
+                    victim = min(
+                        victims, key=lambda f: self._residents[f].get("last_used", 0.0)
+                    )
+                    res = self._residents.pop(victim, None)
+                    if res is not None:
+                        try:
+                            del res["model"]
+                            del res["processor"]
+                        except Exception:
+                            pass
+                    gc.collect()
+                    try:
+                        import torch
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                            torch.cuda.ipc_collect()
+                    except Exception:
+                        pass
+                    print(
+                        f"[StageLifecycleRunner] OOM loading {spec.base_model_family}: "
+                        f"evicted resident {victim}, retrying "
+                        f"(attempt {attempt + 1})"
+                    )
 
             self.active_stage = stage
             self.active_spec = spec
             self._loaded_base_family = spec.base_model_family
+            # Park it so a later switch back is a resident_reuse, not a reload.
+            self._register_resident(spec.base_model_family)
             self.active_mode = mode
             self.activated_at = time.time()
             self.last_used_at = self.activated_at
@@ -502,7 +724,7 @@ class StageModelLifecycleManager:
         base_model, processor = loader.from_pretrained(
             spec.base_model_id,
             load_in_4bit=True,
-            max_seq_length=4096,
+            max_seq_length=VLM_MAX_SEQ_LENGTH,
             full_finetuning=False,
         )
         if (adapter_dir / "adapter_config.json").exists():
@@ -541,11 +763,27 @@ class StageModelLifecycleManager:
             prev_spec = self.active_spec
             prev_mode = self.active_mode
 
-            try:
-                if self._model is not None and hasattr(self._model, "to"):
-                    self._model.to("cpu")
-            except Exception:
-                pass
+            # Park the active model as a resident before dropping the pointers.
+            # Residents we are keeping stay ON THE GPU -- migrating them to CPU is
+            # exactly the cost this residency layer exists to avoid. Only families
+            # that are actually being dropped leave the GPU, and that decision is
+            # made by _evict_to_make_room on the next load.
+            active_family = self._loaded_base_family
+            self._register_resident(active_family)
+            keep_on_gpu = (
+                active_family is not None
+                and active_family in self._residents
+                and (
+                    active_family in self._pinned_families
+                    or len(self._residents) <= RESIDENT_FAMILY_BUDGET
+                )
+            )
+            if not keep_on_gpu:
+                try:
+                    if self._model is not None and hasattr(self._model, "to"):
+                        self._model.to("cpu")
+                except Exception:
+                    pass
             self._model = None
             self._processor = None
             self._loaded_base_family = None
@@ -1131,7 +1369,7 @@ class StageModelLifecycleManager:
                 if self.active_stage and self.idle_ttl_sec > 0 and self.last_used_at
                 else None
             )
-            return {
+            snapshot = {
                 "active_stage": self.active_stage,
                 "active_adapter": self.active_spec.adapter_id if self.active_spec else None,
                 "active_base_model": self.active_spec.base_model_id if self.active_spec else None,
@@ -1141,8 +1379,80 @@ class StageModelLifecycleManager:
                 "idle_ttl_sec": self.idle_ttl_sec,
                 "remaining_ttl_sec": rem_ttl,
                 "vram": get_vram_stats_mb(),
+                "resident_families": sorted(self._residents.keys()),
+                "pinned_families": sorted(self._pinned_families),
+                "resident_family_budget": RESIDENT_FAMILY_BUDGET,
+                "vlm_max_seq_length": VLM_MAX_SEQ_LENGTH,
                 "transition_count": len(self.transitions),
-                "recent_transitions": [asdict(t) for t in self.transitions[-10:]],
+                "recent_transitions": [asdict(t) for t in self.transitions[-25:]],
+            }
+            self._status_cache = snapshot
+            self._status_cached_at = time.time()
+            return snapshot
+
+    def _lock_is_held(self) -> bool:
+        """Best-effort 'is another thread inside the lock?' probe.
+
+        NOTE: self._lock is a reentrant lock (threading.RLock), which -- unlike
+        threading.Lock -- exposes no .locked() method. A non-blocking acquire is
+        the only portable probe. Because the lock is reentrant this reports False
+        when the *calling* thread holds it, which is the correct answer here:
+        we only care whether someone else is in a critical section.
+        """
+        try:
+            if self._lock.acquire(blocking=False):
+                self._lock.release()
+                return False
+            return True
+        except Exception:
+            return False
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        """Lock-free status for observability while the worker is busy.
+
+        /lifecycle/status acquires the model lock, so during a long inference it
+        blocks for the whole request -- which made a busy worker indistinguishable
+        from a dead one and timed out watchdogs. This reads the plain attributes
+        without taking the lock. Reads are best-effort: if a concurrent mutation
+        races us we fall back to the last snapshot taken under the lock.
+        """
+        try:
+            now = time.time()
+            rem_ttl = (
+                max(0.0, round(self.idle_ttl_sec - (now - self.last_used_at), 1))
+                if self.active_stage and self.idle_ttl_sec > 0 and self.last_used_at
+                else None
+            )
+            snap = {
+                "active_stage": self.active_stage,
+                "active_adapter": self.active_spec.adapter_id if self.active_spec else None,
+                "active_base_model": self.active_spec.base_model_id if self.active_spec else None,
+                "base_model_family": self._loaded_base_family,
+                "loaded_adapters": sorted(self._loaded_adapters),
+                "mode": self.active_mode,
+                "idle_ttl_sec": self.idle_ttl_sec,
+                "remaining_ttl_sec": rem_ttl,
+                "vram": get_vram_stats_mb(),
+                "resident_families": sorted(self._residents.keys()),
+                "pinned_families": sorted(self._pinned_families),
+                "resident_family_budget": RESIDENT_FAMILY_BUDGET,
+                "vlm_max_seq_length": VLM_MAX_SEQ_LENGTH,
+                "transition_count": len(self.transitions),
+                "recent_transitions": [asdict(t) for t in self.transitions[-25:]],
+            }
+            self._status_cache = snap
+            self._status_cached_at = now
+            return {**snap, "snapshot_age_sec": 0.0, "lock_held": self._lock_is_held(), "stale": False}
+        except Exception:
+            cached = self._status_cache
+            if not cached:
+                return {"available": False, "reason": "no status captured yet"}
+            age = time.time() - (self._status_cached_at or 0.0)
+            return {
+                **cached,
+                "snapshot_age_sec": round(age, 1),
+                "lock_held": self._lock_is_held(),
+                "stale": age > 5.0,
             }
 
 
@@ -1172,7 +1482,12 @@ def serve_http(manager: StageModelLifecycleManager, host: str, port: int) -> Non
                 self._send_json(200, {"status": "ok", **manager.health()})
                 return
             if self.path == "/lifecycle/status":
-                self._send_json(200, {"status": "ok", **manager.status()})
+                # Non-blocking by default so a busy worker stays observable.
+                # Pass ?fresh=1 to block on the model lock for an exact read.
+                if "fresh=1" in (self.path or ""):
+                    self._send_json(200, {"status": "ok", **manager.status()})
+                else:
+                    self._send_json(200, {"status": "ok", **manager.status_snapshot()})
                 return
             if self.path == "/v1/models":
                 data = [
