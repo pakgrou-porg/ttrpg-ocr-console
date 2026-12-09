@@ -618,6 +618,22 @@ class StageModelLifecycleManager:
             # free and the ~11 GB Gemma layout model will not fit). So treat a
             # fit failure as recoverable: evict the LRU non-pinned resident and
             # retry, instead of surfacing a hard 500 to the pipeline.
+            # Release cached-but-unused CUDA segments before EVERY load attempt.
+            # The caching allocator keeps a large pool reserved above what is
+            # live (measured in production: 4.4 GB allocated vs 14.7 GB
+            # reserved), and Unsloth's fit check reads *free* memory -- so a
+            # model can fail to load against reserved memory it could actually
+            # have used. Emptying first turns the OOM-retry below from the
+            # common path into the rare path, and avoids the ping-pong where
+            # evicting Qwen for Gemma forces a cold Qwen reload right after.
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.ipc_collect()
+            except Exception:
+                pass
+
             adapter_dir = self.resolve_adapter_path(spec)
             attempt = 0
             while True:
