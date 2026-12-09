@@ -302,13 +302,62 @@ class StageModelLifecycleManager:
 
         self.transitions: List[LifecycleTransitionEvent] = []
         self._stop_watchdog = threading.Event()
+
+        # Lock-free health snapshot. Replaced by a single atomic assignment (safe
+        # under the GIL) so /health never has to acquire _lock. Without this, a
+        # worker that is merely busy inferring is indistinguishable from a dead
+        # one: the port stays bound but /health blocks until the inference
+        # finishes, which makes any watchdog false-positive and kill a healthy
+        # worker mid-request.
+        self._health: Dict[str, Any] = {
+            "alive": True,
+            "ts": time.time(),
+            "active_stage": None,
+            "active_adapter": None,
+            "mode": "idle",
+            "busy": False,
+        }
+        self._publish_health()
+
         self._watchdog_thread = threading.Thread(
             target=self._idle_watchdog_loop, daemon=True
         )
         self._watchdog_thread.start()
 
+    def _publish_health(self) -> None:
+        """Build and atomically publish the health snapshot.
+
+        Deliberately takes NO lock. Reads individual attributes directly; the GIL
+        makes each read atomic, and mild staleness across a few fields is harmless
+        for a liveness probe. The published dict is replaced wholesale so readers
+        never observe a half-mutated structure.
+        """
+        try:
+            stage = self.active_stage
+            adapter = self.active_spec.adapter_id if self.active_spec else None
+            mode = self.active_mode
+        except Exception:
+            stage, adapter, mode = None, None, "unknown"
+        self._health = {
+            "alive": True,
+            "ts": time.time(),
+            "active_stage": stage,
+            "active_adapter": adapter,
+            "mode": mode,
+            # busy == a stage is loaded and presumably mid-inference
+            "busy": stage is not None,
+        }
+
+    def health(self) -> Dict[str, Any]:
+        """Lock-free liveness read. Safe to call while the worker is inferring."""
+        return self._health
+
     def _idle_watchdog_loop(self) -> None:
         while not self._stop_watchdog.wait(5.0):
+            # Publish liveness BEFORE touching the lock. If we published only
+            # inside the lock, a long inference would starve the heartbeat and a
+            # watchdog would read a healthy-but-busy worker as dead.
+            self._publish_health()
             with self._lock:
                 if (
                     self.active_stage is not None
@@ -318,6 +367,8 @@ class StageModelLifecycleManager:
                     idle_for = time.time() - self.last_used_at
                     if idle_for >= self.idle_ttl_sec:
                         self.deactivate(reason="auto_idle_deactivate")
+            # Refresh again post-transition so the snapshot reflects any unload.
+            self._publish_health()
 
     def resolve_adapter_path(self, spec: StageModelSpec) -> Path:
         candidate = self.models_root / spec.adapter_id
@@ -1115,7 +1166,12 @@ def serve_http(manager: StageModelLifecycleManager, host: str, port: int) -> Non
                 )
 
         def do_GET(self) -> None:
-            if self.path in ("/health", "/lifecycle/status"):
+            # /health is LOCK-FREE so a busy worker still answers instantly.
+            # Detailed state lives on /lifecycle/status, which may block.
+            if self.path == "/health":
+                self._send_json(200, {"status": "ok", **manager.health()})
+                return
+            if self.path == "/lifecycle/status":
                 self._send_json(200, {"status": "ok", **manager.status()})
                 return
             if self.path == "/v1/models":
