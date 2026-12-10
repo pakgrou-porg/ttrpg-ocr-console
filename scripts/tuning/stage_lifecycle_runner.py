@@ -237,6 +237,15 @@ RESIDENT_VRAM_FLOOR_MB: float = float(os.environ.get("KODEX_VRAM_FLOOR_MB", "102
 # shrinks the resident footprint and shortens cold load.
 VLM_MAX_SEQ_LENGTH: int = int(os.environ.get("KODEX_VLM_MAX_SEQ_LENGTH", "1024"))
 
+# Detection score threshold for the RT-DETR bbox stage. The deployed value was a
+# hardcoded 0.18, but the training manifest for kodex-vision-bbox-detector records
+# best_score_threshold = 0.08 -- the value that produced val 0.8287 / test 0.808.
+# At 0.18 the model's whole useful signal was being discarded: measured over 48
+# production pages, mean coverage fell to 27.2% with 24 pages under 20% and 11
+# pages returning ZERO boxes. At 0.08: mean coverage 72.1%, no page under 20%,
+# no empty pages. The manifest value wins when present; this is the fallback.
+BBOX_SCORE_THRESHOLD: float = float(os.environ.get("KODEX_BBOX_SCORE_THRESHOLD", "0.08"))
+
 
 def get_total_vram_mb() -> float:
     try:
@@ -730,6 +739,31 @@ class StageModelLifecycleManager:
         self._model = AutoModelForObjectDetection.from_pretrained(model_src).to(device)
         self._model.eval()
         self._loaded_adapters = {spec.adapter_id}
+        # Honour the threshold the model was actually tuned at. The training
+        # manifest records best_score_threshold; using anything else silently
+        # re-tunes the detector's operating point away from its validated one.
+        self._bbox_threshold = BBOX_SCORE_THRESHOLD
+        manifest = adapter_dir / "training_manifest.json"
+        if manifest.exists():
+            try:
+                meta = json.loads(manifest.read_text(encoding="utf-8"))
+                thr = meta.get("best_score_threshold")
+                if isinstance(thr, (int, float)) and 0.0 < float(thr) < 1.0:
+                    self._bbox_threshold = float(thr)
+                    print(
+                        f"[StageLifecycleRunner] bbox_detection using trained "
+                        f"best_score_threshold={thr} (manifest {meta.get('experiment_id', '?')})"
+                    )
+            except Exception as exc:
+                print(
+                    f"[StageLifecycleRunner] Could not read best_score_threshold "
+                    f"from {manifest.name}: {exc}; using {BBOX_SCORE_THRESHOLD}"
+                )
+        else:
+            print(
+                f"[StageLifecycleRunner] No training_manifest.json; bbox_detection "
+                f"falling back to threshold {BBOX_SCORE_THRESHOLD}"
+            )
 
     def _load_vlm_lora(self, spec: StageModelSpec, adapter_dir: Path) -> None:
         from unsloth import FastLanguageModel, FastVisionModel
@@ -1041,7 +1075,9 @@ class StageModelLifecycleManager:
 
         target_sizes = torch.tensor([[100.0, 100.0]], device=device)
         res = self._processor.post_process_object_detection(
-            outputs, threshold=0.18, target_sizes=target_sizes
+            outputs,
+            threshold=float(getattr(self, "_bbox_threshold", BBOX_SCORE_THRESHOLD)),
+            target_sizes=target_sizes,
         )[0]
 
         boxes_xyxy = res["boxes"]
