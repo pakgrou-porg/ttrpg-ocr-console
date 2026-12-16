@@ -525,11 +525,30 @@ def _require_training_stack() -> None:
         raise SystemExit(3)
 
 
+def _normalize_vision_messages(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Ensure every message in a vision record uses list-of-parts content
+    so UnslothVisionDataCollator and chat templates handle system/user/assistant uniformly."""
+    normed: List[Dict[str, Any]] = []
+    for rec in records:
+        new_msgs = []
+        for m in rec.get("messages", []):
+            role = m.get("role", "user")
+            content = m.get("content", "")
+            if isinstance(content, str):
+                new_msgs.append({"role": role, "content": [{"type": "text", "text": content}]})
+            elif isinstance(content, list):
+                new_msgs.append({"role": role, "content": content})
+            else:
+                new_msgs.append({"role": role, "content": [{"type": "text", "text": str(content)}]})
+        normed.append({"messages": new_msgs})
+    return normed
+
+
 def train(args: argparse.Namespace) -> int:
     _require_training_stack()
     import torch
     from unsloth import FastLanguageModel, FastVisionModel
-    from unsloth.trainers import SFTConfig, SFTTrainer  # re-exported trl classes
+    from trl import SFTConfig, SFTTrainer
     from datasets import Dataset
 
     cfg = STAGE_CONFIGS[args.stage]
@@ -563,12 +582,16 @@ def train(args: argparse.Namespace) -> int:
         target_modules="all-linear",
     )
     if is_vision:
+        FastVisionModel.for_training(model)
         model = FastVisionModel.get_peft_model(
             model,
             finetune_vision_layers=cfg.finetune_vision_layers,
             finetune_language_layers=cfg.finetune_language_layers,
+            finetune_attention_modules=True,
+            finetune_mlp_modules=True,
             **peft_kwargs)
     else:
+        FastLanguageModel.for_training(model)
         model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
 
     train_records = load_train_records(args.train_jsonl, args.stage)
@@ -587,35 +610,38 @@ def train(args: argparse.Namespace) -> int:
         print("error: no usable training records", file=sys.stderr)
         return 4
 
-    train_ds = Dataset.from_list(train_records)
-    val_ds = Dataset.from_list(val_records) if val_records else None
-
-    sft_kwargs = dict(
-        model=model,
-        train_dataset=train_ds,
-        eval_dataset=val_ds,
-        args=SFTConfig(
-            per_device_train_batch_size=args.batch_size,
-            gradient_accumulation_steps=args.grad_accum,
-            num_train_epochs=args.epochs,
-            learning_rate=args.lr,
-            warmup_steps=args.warmup_steps,
-            weight_decay=args.weight_decay,
-            optim="adamw_8bit" if args.load_in_4bit else "adamw_torch",
-            dtype=torch.float16 if torch.cuda.is_available() and not args.load_in_4bit
-            else None,
-            logging_steps=5,
-            save_strategy="epoch",
-            seed=args.seed,
-            output_dir=str(out_dir / "checkpoint"),
-        ),
+    sft_config_kwargs = dict(
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        num_train_epochs=args.epochs,
+        learning_rate=args.lr,
+        warmup_steps=args.warmup_steps,
+        weight_decay=args.weight_decay,
+        optim="adamw_8bit" if args.load_in_4bit else "adamw_torch",
+        logging_steps=5,
+        save_strategy="epoch",
+        seed=args.seed,
+        max_length=max_seq_len,
+        output_dir=str(out_dir / "checkpoint"),
+        report_to="none",
     )
     if is_vision:
-        from unsloth import UnslothVisionDataCollator
-        sft_kwargs["tokenizer"] = processor
-        sft_kwargs["data_collator"] = UnslothVisionDataCollator(model, processor)
+        sft_config_kwargs["remove_unused_columns"] = False
+        sft_config_kwargs["dataset_text_field"] = ""
+        sft_config_kwargs["dataset_kwargs"] = {"skip_prepare_dataset": True}
+
+    sft_kwargs: Dict[str, Any] = dict(
+        model=model,
+        args=SFTConfig(**sft_config_kwargs),
+    )
+    if is_vision:
+        from unsloth.trainer import UnslothVisionDataCollator
+        sft_kwargs["processing_class"] = processor
+        sft_kwargs["data_collator"] = UnslothVisionDataCollator(model, processor, resize="min")
+        sft_kwargs["train_dataset"] = _normalize_vision_messages(train_records)
+        sft_kwargs["eval_dataset"] = _normalize_vision_messages(val_records) if val_records else None
     else:
-        sft_kwargs["tokenizer"] = tokenizer
+        sft_kwargs["processing_class"] = tokenizer
         # Standard ChatML formatting for the text-only breaks stage.
         formatted = [{"text": tokenizer.apply_chat_template(
             r["messages"], tokenize=False, add_generation_prompt=False)}
@@ -625,6 +651,8 @@ def train(args: argparse.Namespace) -> int:
             val_ds = Dataset.from_list([{"text": tokenizer.apply_chat_template(
                 r["messages"], tokenize=False, add_generation_prompt=False)}
                 for r in val_records])
+        else:
+            val_ds = None
         sft_kwargs["train_dataset"] = train_ds
         sft_kwargs["eval_dataset"] = val_ds
 
