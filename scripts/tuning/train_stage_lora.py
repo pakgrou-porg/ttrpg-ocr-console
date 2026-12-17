@@ -29,13 +29,16 @@ Outputs:
 Examples:
   # Structural validation only — no GPU / no unsloth install required:
   python scripts/tuning/train_stage_lora.py --stage bbox_detection \
-      --train-jsonl data/corpus/bbox.train.jsonl --dry-run
+      --train-jsonl data/corpus/bbox.train.jsonl \
+      --base-model unsloth/Qwen3.5-4B --dry-run
 
+  # Retraining requirement: use unsloth/Qwen3.5-4B, not Qwen2.5-VL-7B-Instruct.
+  # This is an explicit run choice; the generic stage defaults remain unchanged.
   # Real QLoRA run:
   python scripts/tuning/train_stage_lora.py --stage bbox_detection \
       --train-jsonl data/corpus/bbox.train.jsonl \
       --val-jsonl   data/corpus/bbox.val.jsonl \
-      --base-model  Qwen/Qwen2.5-VL-7B-Instruct \
+      --base-model  unsloth/Qwen3.5-4B \
       --output-dir  runs/kodex-bbox-lora-v1 --epochs 3 --lr 2e-4 \
       --export-gguf q4_k_m
 
@@ -346,11 +349,26 @@ def validate_jsonl(path: str, stage: str, check_images: bool = True) -> DatasetR
                 rep.split_counts["<untagged→train>"] += 1
             else:
                 rep.split_counts[str(md["split"])] += 1
-            # Vision stages must carry an image part; text stage may carry none.
-            _parts, images = _user_parts(rec)
-            if cfg.requires_images and not images:
-                rep.errors.append(f"{where}: vision-stage record has no image part")
-                continue
+            # Validate exactly the image representation consumed by the collator.
+            if cfg.requires_images:
+                try:
+                    prepared = _prepare_unsloth_vision(rec)
+                except ValueError as e:
+                    if str(e) == "vision record has no images":
+                        rep.errors.append(f"{where}: vision-stage record has no image part")
+                    else:
+                        rep.errors.append(f"{where}: invalid vision record: {e}")
+                    continue
+                user_has_image = any(
+                    msg.get("role") == "user" and any(
+                        part.get("type") == "image" for part in msg["content"])
+                    for msg in prepared["messages"])
+                if not user_has_image:
+                    rep.errors.append(f"{where}: vision-stage record has no image part in user message")
+                    continue
+                images = prepared["images"]
+            else:
+                _parts, images = _user_parts(rec)
             if check_images:
                 bad_img = False
                 for url in images:
@@ -381,6 +399,63 @@ def validate_jsonl(path: str, stage: str, check_images: bool = True) -> DatasetR
 # Dataset loading for training (kept unsloth-free; returns raw message lists)
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _prepare_unsloth_vision(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize chat parts and align image markers with the collator's images column.
+
+    Exporters emit inline image data as either image or image_url parts. Move
+    image payloads out of heterogeneous message structs before Arrow conversion,
+    and use the collator's images-column path to decode them.
+    Existing bare markers consume existing column entries in encounter order.
+    """
+    messages = record.get("messages")
+    if not isinstance(messages, list):
+        raise ValueError("vision record must contain a messages list")
+    column = record.get("images", [])
+    if not isinstance(column, list):
+        raise ValueError("vision record images must be a list")
+    column_index = 0
+    images: List[str] = []
+    normalized = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise ValueError("vision messages must be objects")
+        content = msg.get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            raise ValueError("vision message content must be a string or list")
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                raise ValueError("vision content parts must be objects")
+            kind = part.get("type")
+            if kind == "text":
+                parts.append(dict(part))
+                continue
+            if kind == "image":
+                payload = part.get("image")
+                if payload is None:
+                    if column_index >= len(column):
+                        raise ValueError("image marker has no corresponding image")
+                    payload = column[column_index]
+                    column_index += 1
+            elif kind == "image_url":
+                value = part.get("image_url")
+                payload = value.get("url") if isinstance(value, dict) else value
+            else:
+                raise ValueError(f"unsupported vision content part: {kind!r}")
+            if not isinstance(payload, str) or not payload.strip():
+                raise ValueError("vision image must be a non-empty URL, data URL, or path")
+            images.append(payload)
+            parts.append({"type": "image"})
+        normalized.append({**msg, "content": parts})
+    if column_index != len(column):
+        raise ValueError("vision images column has unmatched entries")
+    if not images:
+        raise ValueError("vision record has no images")
+    return {**record, "messages": normalized, "images": images}
+
+
 def load_train_records(path: str, stage: str, split_filter: Optional[str] = None
                        ) -> List[Dict[str, Any]]:
     """Load validated ChatML records for --train-jsonl/--val-jsonl."""
@@ -393,7 +468,10 @@ def load_train_records(path: str, stage: str, split_filter: Optional[str] = None
             continue
         if split_filter and ev.record_split(rec) != split_filter:
             continue
-        out.append({"messages": rec["messages"]})
+        row = {"messages": rec["messages"]}
+        if "images" in rec:
+            row["images"] = rec["images"]
+        out.append(row)
     return out
 
 
@@ -527,9 +605,8 @@ def _require_training_stack() -> None:
 
 def train(args: argparse.Namespace) -> int:
     _require_training_stack()
-    import torch
     from unsloth import FastLanguageModel, FastVisionModel
-    from unsloth.trainers import SFTConfig, SFTTrainer  # re-exported trl classes
+    from trl import SFTConfig, SFTTrainer
     from datasets import Dataset
 
     cfg = STAGE_CONFIGS[args.stage]
@@ -563,12 +640,16 @@ def train(args: argparse.Namespace) -> int:
         target_modules="all-linear",
     )
     if is_vision:
+        FastVisionModel.for_training(model)
         model = FastVisionModel.get_peft_model(
             model,
             finetune_vision_layers=cfg.finetune_vision_layers,
             finetune_language_layers=cfg.finetune_language_layers,
+            finetune_attention_modules=True,
+            finetune_mlp_modules=True,
             **peft_kwargs)
     else:
+        FastLanguageModel.for_training(model)
         model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
 
     train_records = load_train_records(args.train_jsonl, args.stage)
@@ -587,57 +668,56 @@ def train(args: argparse.Namespace) -> int:
         print("error: no usable training records", file=sys.stderr)
         return 4
 
-    train_ds = Dataset.from_list(train_records)
-    val_ds = Dataset.from_list(val_records) if val_records else None
-
-    sft_kwargs = dict(
-        model=model,
-        train_dataset=train_ds,
-        eval_dataset=val_ds,
-        args=SFTConfig(
-            per_device_train_batch_size=args.batch_size,
-            gradient_accumulation_steps=args.grad_accum,
-            num_train_epochs=args.epochs,
-            learning_rate=args.lr,
-            warmup_steps=args.warmup_steps,
-            weight_decay=args.weight_decay,
-            optim="adamw_8bit" if args.load_in_4bit else "adamw_torch",
-            dtype=torch.float16 if torch.cuda.is_available() and not args.load_in_4bit
-            else None,
-            logging_steps=5,
-            save_strategy="epoch",
-            seed=args.seed,
-            output_dir=str(out_dir / "checkpoint"),
-        ),
+    config_kwargs: Dict[str, Any] = dict(
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        num_train_epochs=args.epochs,
+        learning_rate=args.lr,
+        warmup_steps=args.warmup_steps,
+        weight_decay=args.weight_decay,
+        optim="adamw_8bit" if args.load_in_4bit else "adamw_torch",
+        logging_steps=5,
+        save_strategy="epoch",
+        seed=args.seed,
+        max_length=max_seq_len,
+        output_dir=str(out_dir / "checkpoint"),
+        report_to="none",
     )
     if is_vision:
-        from unsloth import UnslothVisionDataCollator
-        sft_kwargs["tokenizer"] = processor
-        sft_kwargs["data_collator"] = UnslothVisionDataCollator(model, processor)
+        # Normalize before Arrow conversion, then retain both columns for the
+        # vision collator; installed TRL requires a datasets.Dataset, not a list.
+        config_kwargs.update(remove_unused_columns=False, dataset_text_field="",
+                             dataset_kwargs={"skip_prepare_dataset": True})
+        train_ds = Dataset.from_list([_prepare_unsloth_vision(r) for r in train_records])
+        val_ds = Dataset.from_list([_prepare_unsloth_vision(r) for r in val_records]) if val_records else None
+        from unsloth.trainer import UnslothVisionDataCollator
+        instr, resp = resolved["response_mask_parts"]
+        collator = UnslothVisionDataCollator(
+            model, processor, resize="min", max_seq_length=max_seq_len,
+            train_on_responses_only=True, instruction_part=instr, response_part=resp)
+        sft_kwargs = dict(model=model, processing_class=processor,
+                          train_dataset=train_ds, eval_dataset=val_ds,
+                          data_collator=collator, args=SFTConfig(**config_kwargs))
     else:
-        sft_kwargs["tokenizer"] = tokenizer
         # Standard ChatML formatting for the text-only breaks stage.
         formatted = [{"text": tokenizer.apply_chat_template(
             r["messages"], tokenize=False, add_generation_prompt=False)}
             for r in train_records]
         train_ds = Dataset.from_list(formatted)
-        if val_records:
-            val_ds = Dataset.from_list([{"text": tokenizer.apply_chat_template(
-                r["messages"], tokenize=False, add_generation_prompt=False)}
-                for r in val_records])
-        sft_kwargs["train_dataset"] = train_ds
-        sft_kwargs["eval_dataset"] = val_ds
+        val_ds = Dataset.from_list([{"text": tokenizer.apply_chat_template(
+            r["messages"], tokenize=False, add_generation_prompt=False)}
+            for r in val_records]) if val_records else None
+        sft_kwargs = dict(model=model, processing_class=tokenizer,
+                          train_dataset=train_ds, eval_dataset=val_ds,
+                          args=SFTConfig(**config_kwargs))
 
     print("[train] starting SFTTrainer …")
     trainer = SFTTrainer(**sft_kwargs)
     if not is_vision:
-        # Response-only loss masking: gradients on assistant JSON only.
         from unsloth.chat_templates import train_on_responses_only
         instr, resp = resolved["response_mask_parts"]
         trainer = train_on_responses_only(
             trainer, instruction_part=instr, response_part=resp)
-    # NOTE: Unsloth's vision collator already masks everything except assistant
-    # spans, so response-only loss is enforced for FastVisionModel runs too.
 
     stats = trainer.train()
     print(f"[train] done: {stats}")
@@ -775,9 +855,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.dry_run:
         return dry_run(args)
     if not args.skip_validation:
-        rep = validate_jsonl(args.train_jsonl, args.stage)
-        _print_dataset_report(rep, "train")
-        if rep.errors:
+        datasets = [("train", args.train_jsonl)]
+        if args.val_jsonl:
+            datasets.append(("val", args.val_jsonl))
+        invalid = False
+        for role, path in datasets:
+            rep = validate_jsonl(path, args.stage)
+            _print_dataset_report(rep, role)
+            invalid = invalid or bool(rep.errors)
+        if invalid:
             print("Pre-train validation gate failed; fix the dataset or pass "
                   "--skip-validation.", file=sys.stderr)
             return 1
