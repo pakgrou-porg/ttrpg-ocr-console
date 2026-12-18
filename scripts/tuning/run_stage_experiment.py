@@ -756,7 +756,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Run baseline, QLoRA tuning, and Karpathy-style self-improving loops.")
     ap.add_argument("--stage", required=True, choices=list(tsl.STAGE_CONFIGS.keys()))
     ap.add_argument("--mode", default="full", choices=("baseline", "tune-and-eval", "full"))
-    ap.add_argument("--base-model", default="unsloth/gemma-4-E4B-it")
+    ap.add_argument("--base-model", default=None)
     ap.add_argument("--endpoint-url", default=None, help="If set for --mode baseline, evaluate an HTTP endpoint instead of local GPU")
     ap.add_argument("--train-jsonl", required=True)
     ap.add_argument("--val-jsonl", required=True)
@@ -776,6 +776,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--auto-improve-rounds", type=int, default=1, help="Number of Karpathy-style tune->eval->error-mine rounds")
     ap.add_argument("--seed", type=int, default=3407)
     args = ap.parse_args(argv)
+
+    if args.base_model is None:
+        args.base_model = tsl.STAGE_CONFIGS[args.stage].default_base_model
+    tsl.assert_base_family(tsl.STAGE_CONFIGS[args.stage], args.base_model)
 
     runs_root = Path(args.runs_root)
     ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")

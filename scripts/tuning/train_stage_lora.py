@@ -90,13 +90,15 @@ class StageConfig:
     requires_images: bool = True
     max_seq_length: int = 2048
     notes: str = ""
+    expected_base_family: Optional[str] = None
 
 
 STAGE_CONFIGS: Dict[str, StageConfig] = {
     "layout_analysis": StageConfig(
         stage="layout_analysis",
         architecture="FastVisionModel",
-        default_base_model="Qwen/Qwen2.5-VL-3B-Instruct",
+        default_base_model="unsloth/Qwen3.5-4B",
+        expected_base_family="qwen3.5-4b",
         suggested_base_models=("google/gemma-4-e4b", "Qwen/Qwen2.5-VL-3B-Instruct"),
         finetune_vision_layers=True,
         finetune_language_layers=True,
@@ -107,7 +109,8 @@ STAGE_CONFIGS: Dict[str, StageConfig] = {
     "bbox_detection": StageConfig(
         stage="bbox_detection",
         architecture="FastVisionModel",
-        default_base_model="Qwen/Qwen2.5-VL-7B-Instruct",
+        default_base_model="unsloth/Qwen3.5-4B",
+        expected_base_family="qwen3.5-4b",
         suggested_base_models=("google/gemma-4-12b-it", "Qwen/Qwen2.5-VL-7B-Instruct"),
         finetune_vision_layers=True,
         finetune_language_layers=True,
@@ -118,7 +121,8 @@ STAGE_CONFIGS: Dict[str, StageConfig] = {
     "ocr_extraction": StageConfig(
         stage="ocr_extraction",
         architecture="FastVisionModel",
-        default_base_model="Qwen/Qwen2.5-VL-7B-Instruct",
+        default_base_model="unsloth/Qwen3.5-4B",
+        expected_base_family="qwen3.5-4b",
         suggested_base_models=("Qwen/Qwen2.5-VL-7B-Instruct", "google/gemma-4-12b-it"),
         finetune_vision_layers=False,   # preserve pretrained glyph recognition
         finetune_language_layers=True,  # adapt JSON block structure + abbreviations
@@ -130,7 +134,8 @@ STAGE_CONFIGS: Dict[str, StageConfig] = {
     "tabular_extraction": StageConfig(
         stage="tabular_extraction",
         architecture="FastVisionModel",
-        default_base_model="Qwen/Qwen2.5-VL-7B-Instruct",
+        default_base_model="unsloth/Qwen3.5-4B",
+        expected_base_family="qwen3.5-4b",
         suggested_base_models=("Qwen/Qwen2.5-VL-7B-Instruct", "google/gemma-4-12b-it"),
         finetune_vision_layers=True,
         finetune_language_layers=True,
@@ -143,6 +148,7 @@ STAGE_CONFIGS: Dict[str, StageConfig] = {
         stage="content_break_detect",
         architecture="FastLanguageModel",
         default_base_model="Qwen/Qwen3-4B",
+        expected_base_family="qwen3",
         suggested_base_models=("qwen3.8-flash-next", "Qwen/Qwen3-4B"),
         finetune_vision_layers=False,
         finetune_language_layers=True,
@@ -162,6 +168,20 @@ RESPONSE_MASK_MARKERS: Tuple[Tuple[Tuple[str, str], Tuple[str, ...]], ...] = (
     (("<|im_start|>user\n", "<|im_start|>assistant\n"), ("",)),  # fallback
 )
 
+
+def assert_base_family(cfg, base_model: str) -> None:
+    """Hard guard: the resolved base must match cfg.expected_base_family.
+    Raises AssertionError (not a bare assert) so -O cannot strip it."""
+    fam = getattr(cfg, "expected_base_family", None)
+    if not fam:
+        return
+    if fam.casefold() not in str(base_model).casefold():
+        raise AssertionError(
+            "resolved base_model " + repr(base_model)
+            + " is not in the expected family " + repr(fam)
+            + " for stage " + repr(getattr(cfg, "stage", "?"))
+            + " (default=" + repr(getattr(cfg, "default_base_model", "?")) + ")."
+            + " Pass a matching --base-model or fix the stage default.")
 
 def response_mask_parts(base_model: str,
                         override_instruction: Optional[str],
@@ -850,6 +870,8 @@ def _print_dataset_report(rep: DatasetReport, role: str) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    _cfg = STAGE_CONFIGS[args.stage]
+    assert_base_family(_cfg, args.base_model or _cfg.default_base_model)
     if not args.dry_run and not args.output_dir:
         ap.error("--output-dir is required unless --dry-run")
     if args.dry_run:
