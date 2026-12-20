@@ -1,0 +1,113 @@
+# ─── Kodex ML stack (Portainer stack: "kodex-ml") ────────────────────────────
+# Replaces the hand-built `kodex-train` container and the `docker exec -d`
+# worker that ran inside it. Both are now compose-managed, auto-restarting and
+# health-checked.
+#
+# Why this exists: the previous kodex-train had RestartPolicy=no and the worker
+# was an unmanaged child process. When Pipboy rebooted on 2026-12-20 neither came
+# back, and Kodex silently degraded to external LLMs (Asus Gemma / Halo Qwen)
+# for ~2 hours via stage_inscriptions fallback.
+#
+# Deploy standalone:   docker compose -f docker-compose.ml.yml up -d
+# Deploy as Portainer stack: create stack "kodex-ml" from this repo file.
+#
+# The worker keeps the DNS alias `kodex-train` on supabase_net so llm_providers
+# rows 9-13 (base_url http://kodex-train:8765) keep resolving unchanged.
+
+name: kodex-ml
+
+services:
+  worker:
+    image: kodex-ml:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ml
+    container_name: kodex-ml-worker
+    restart: unless-stopped
+    command: >
+      python3 scripts/tuning/stage_lifecycle_runner.py
+      --mode serve --host 0.0.0.0 --port 8765
+    working_dir: /home/karlm/kodex/ttrpg-ocr-console
+    environment:
+      # All three base families co-resident on the 31.86 GiB R9700.
+      KODEX_RESIDENT_FAMILY_BUDGET: "3"
+      HIP_VISIBLE_DEVICES: "0"
+      ROCR_VISIBLE_DEVICES: "0"
+      HF_HOME: /home/karlm/.cache/huggingface
+      HF_HUB_CACHE: /home/karlm/.cache/huggingface/hub
+      TRANSFORMERS_CACHE: /home/karlm/.cache/huggingface/hub
+      # HSA_OVERRIDE_GFX_VERSION deliberately absent.
+    devices:
+      - /dev/kfd
+      - /dev/dri/renderD128
+      - /dev/dri/renderD129
+    group_add:
+      - "44"    # video  (host GID; name does not exist inside the image)
+      - "990"   # render (host GID; required for /dev/dri/renderD*)
+      - "1000"  # karlm  (host UID/GID for the bind mount)
+    shm_size: 12gb
+    volumes:
+      - /home/karlm:/home/karlm
+    networks:
+      supabase_net:
+        aliases:
+          # Serving endpoint. llm_providers 9-13 must point at http://kodex-worker:8765
+          # NOTE: do NOT alias this `kodex-train` — the train service below owns
+          # that container name on the same network and DNS would be ambiguous.
+          - kodex-worker
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - |
+          import urllib.request, sys
+          try:
+              r = urllib.request.urlopen("http://127.0.0.1:8765/health", timeout=8)
+              sys.exit(0 if r.status == 200 else 1)
+          except Exception:
+              sys.exit(1)
+      interval: 30s
+      timeout: 12s
+      retries: 4
+      # Model load can take minutes on a cold cache; don't mark unhealthy during it.
+      start_period: 300s
+    stop_grace_period: 60s
+    labels:
+      io.portainer.stack: kodex-ml
+      com.kodex.role: stage-worker
+
+  train:
+    image: kodex-ml:latest
+    container_name: kodex-train
+    restart: unless-stopped
+    # Idle workbench. Costs no VRAM; started/stopped as a unit with the stack.
+    command: sleep infinity
+    working_dir: /home/karlm
+    environment:
+      HIP_VISIBLE_DEVICES: "0"
+      ROCR_VISIBLE_DEVICES: "0"
+      HF_HOME: /home/karlm/.cache/huggingface
+      HF_HUB_CACHE: /home/karlm/.cache/huggingface/hub
+      TRANSFORMERS_CACHE: /home/karlm/.cache/huggingface/hub
+    devices:
+      - /dev/kfd
+      - /dev/dri/renderD128
+      - /dev/dri/renderD129
+    group_add:
+      - "44"    # video
+      - "990"   # render
+      - "1000"  # karlm
+    shm_size: 12gb
+    volumes:
+      - /home/karlm:/home/karlm
+    networks:
+      - supabase_net
+    labels:
+      io.portainer.stack: kodex-ml
+      com.kodex.role: training-workbench
+
+networks:
+  supabase_net:
+    external: true
+    name: supabase_net

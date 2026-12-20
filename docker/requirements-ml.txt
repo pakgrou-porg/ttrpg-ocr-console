@@ -1,0 +1,19 @@
+# Kodex ML stack — pinned application layer.
+#
+# IMPORTANT: torch / torchvision / torchaudio and every amd-torch-device-* / apex
+# package come from the ROCm base image (rocm/pytorch:rocm7.14_ubuntu24.04_py3.12_pytorch_release_2.12.0)
+# and MUST NOT be reinstalled from PyPI here — doing so replaces the ROCm builds
+# with CUDA/CPU wheels and silently breaks GPU compute.
+#
+# Versions below were captured from the live working venv on Pipboy
+# (/opt/venv, kodex-train) on 2026-12-20 and are the delta over that base.
+#
+# Never set HSA_OVERRIDE_GFX_VERSION for training on gfx1201 (Radeon AI PRO R9700).
+
+unsloth==2026.12.8
+transformers==5.18.0
+trl==1.19.0
+peft==0.22.0
+datasets==4.8.5
+accelerate==1.16.0
+bitsandbytes==0.51.0
