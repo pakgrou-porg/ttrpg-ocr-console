@@ -1,4 +1,5 @@
 import { execFile } from "child_process";
+import { selectOcrTrainingSource } from "./ocrTrainingSource";
 import { promisify } from "util";
 import { readFile, mkdir, readdir } from "fs/promises";
 import sharp from "sharp";
@@ -68,7 +69,7 @@ Required output schema (fill every field with real values from the document):
 document_type must be one of: rulebook, sourcebook, adventure, supplement, setting, magazine, other
 Use null for publisher or game_system if not identifiable from the pages.`;
 
-const PROMPT_LAYOUT_ANALYSIS = `You are a document layout classifier for TTRPG publications.
+export const PROMPT_LAYOUT_ANALYSIS = `You are a document layout classifier for TTRPG publications.
 Examine the full-colour page image and classify its macro layout structure and content indicators.
 ${STRICT_RULES}
 
@@ -90,7 +91,7 @@ You will be shown two text samples from the same page: one read row-by-row (mixi
 Reply with ONLY a JSON object: {"layout":"single"} if the row-by-row sample reads as coherent prose, or {"layout":"multi"} if the column-separated version reads more coherently.
 Base your answer solely on grammatical flow and sentence continuity.`;
 
-const PROMPT_BBOX_DETECTION = `You are a document content-region detector for TTRPG publications.
+export const PROMPT_BBOX_DETECTION = `You are a document content-region detector for TTRPG publications.
 Identify distinct content regions in the page image and estimate each region's bounding box.
 ${STRICT_RULES}
 
@@ -528,7 +529,7 @@ function validateLayoutData(data: Record<string, unknown>): Record<string, unkno
 /**
  * Build the structured context string passed from serial `layout_analysis` into `bbox_detection`.
  */
-function buildLayoutContextForBbox(
+export function buildLayoutContextForBbox(
   layoutData: Record<string, unknown>,
   detectedDocColumns = 1,
 ): string | undefined {
@@ -4086,7 +4087,7 @@ function normalizeTabularTargetForTraining(targetTable: any, reg: any): Record<s
   };
 }
 
-async function encodePageImageForTraining(imagePath: string): Promise<string> {
+export async function encodePageImageForTraining(imagePath: string): Promise<string> {
   const sharp = await loadSharp();
   if (sharp) {
     try {
@@ -4245,8 +4246,9 @@ export async function exportStageDatasetAsJsonl(params: {
       }
     } else if (stage === "ocr_extraction") {
       const imgPath = (page.wasPreprocessed && page.preprocessedPngUrl) ? page.preprocessedPngUrl : page.rawPngUrl;
-      if (!imgPath || !structured || typeof structured !== "object" || Array.isArray(structured)) continue;
-      const normStructured = normalizeOcrStructuredDataForTraining(structured as Record<string, unknown>);
+      const ocrSelection = selectOcrTrainingSource(ocr);
+      if (!imgPath || !ocrSelection.structured) continue;
+      const normStructured = normalizeOcrStructuredDataForTraining(ocrSelection.structured);
       if (!Array.isArray(normStructured.content_blocks) || normStructured.content_blocks.length === 0) continue;
       try {
         const dataUrl = await encodePageImageForTraining(imgPath);
@@ -4263,7 +4265,7 @@ export async function exportStageDatasetAsJsonl(params: {
             },
             { role: "assistant", content: JSON.stringify(normStructured) },
           ],
-          metadata: { documentId, pageId: page.id, pageNumber: page.pageNumber, stage, split: page.datasetSplit ?? "train" },
+          metadata: { documentId, pageId: page.id, pageNumber: page.pageNumber, stage, split: page.datasetSplit ?? "train", ocrTargetSource: ocrSelection.source, correctionReviewerMetadata: ocrSelection.correctionReviewerMetadata, ocrApprovalRecordedAt: ocr?.ocrApprovedAt ?? null, ocrApprovalScopeRecorded: ocr?.ocrApprovalScope ?? null },
         }));
       } catch {
         // Skip missing image file

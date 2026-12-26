@@ -1738,6 +1738,43 @@ export default function TrialsOfTruth() {
     }
   };
 
+  const [correctedStage, setCorrectedStage] = useState<"layout_analysis" | "bbox_detection">("layout_analysis");
+  const [correctedSplit, setCorrectedSplit] = useState<"" | "train" | "val" | "test">("");
+  const [correctedPageId, setCorrectedPageId] = useState("");
+  const [correctedGameSystem, setCorrectedGameSystem] = useState("");
+
+  const downloadJsonl = (filename: string, text: string) => {
+    const blob = new Blob([text], { type: "application/x-ndjson" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportCorrectedMaterials = async (scope: any, label: string) => {
+    setIsExporting(true);
+    try {
+      const res: any = await utils.library.exportCorrectedDataset.fetch({
+        stage: correctedStage,
+        split: correctedSplit || undefined,
+        scope,
+      });
+      if (!res.lineCount) {
+        toast({ title: "Nothing to export", description: "No corrected records matched this scope.", variant: "destructive" });
+        return;
+      }
+      const splitTag = correctedSplit || "all";
+      downloadJsonl(`${correctedStage}_corrected_${splitTag}_${label}_${Date.now()}.jsonl`, res.jsonl);
+      toast({ title: `Exported ${res.lineCount} corrected records`, description: `${correctedStage} \u00b7 ${label}` });
+    } catch (e: any) {
+      toast({ title: "Corrected export failed", description: e.message, variant: "destructive" });
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   return (
     <div className="space-y-8 animate-in fade-in duration-500">
       <div>
@@ -1750,6 +1787,62 @@ export default function TrialsOfTruth() {
           Each tab reveals a different aspect of the OCR output — correct only what needs fixing.
         </p>
       </div>
+
+      {/* Corrected materials export (SFT chat format, HITL provenance) */}
+      <Card>
+        <CardContent className="pt-4 pb-3 space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="font-semibold">Corrected materials export</span>
+            <select
+              value={correctedStage}
+              onChange={e => setCorrectedStage(e.target.value as "layout_analysis" | "bbox_detection")}
+              className="h-8 rounded-md border border-input bg-background px-2 text-sm">
+              <option value="layout_analysis">layout_analysis</option>
+              <option value="bbox_detection">bbox_detection</option>
+            </select>
+            <select
+              value={correctedSplit}
+              onChange={e => setCorrectedSplit(e.target.value as "" | "train" | "val" | "test")}
+              className="h-8 rounded-md border border-input bg-background px-2 text-sm">
+              <option value="">all splits</option>
+              <option value="train">train</option>
+              <option value="val">val</option>
+              <option value="test">test</option>
+            </select>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <Input value={correctedPageId} onChange={e => setCorrectedPageId(e.target.value)} placeholder="page id" className="h-8 w-24" />
+            <Button size="sm" variant="outline" disabled={isExporting || !/^\d+$/.test(correctedPageId)}
+              onClick={() => exportCorrectedMaterials({ kind: "one", pageId: Number(correctedPageId) }, "page")}>
+              Export page
+            </Button>
+            <Button size="sm" variant="outline" disabled={isExporting || selected.size === 0}
+              onClick={() => {
+                const pageIds = [...selected]
+                  .map(id => (items ?? []).find((i: any) => i.id === id)?.pageId)
+                  .filter((p: any) => Number.isInteger(p));
+                if (pageIds.length === 0) {
+                  toast({ title: "No pages in selection", variant: "destructive" });
+                  return;
+                }
+                exportCorrectedMaterials({ kind: "selected", pageIds }, "selected");
+              }}>
+              Export selected ({selected.size})
+            </Button>
+            <Input value={correctedGameSystem} onChange={e => setCorrectedGameSystem(e.target.value)} placeholder="game version, e.g. AD&D 2e" className="h-8 w-48" />
+            <Button size="sm" variant="outline" disabled={isExporting || !correctedGameSystem.trim()}
+              onClick={() => exportCorrectedMaterials(
+                { kind: "gameSystem", gameSystem: correctedGameSystem.trim() },
+                correctedGameSystem.trim().replace(/\s+/g, "-"))}>
+              Export game version
+            </Button>
+            <Button size="sm" variant="outline" disabled={isExporting}
+              onClick={() => exportCorrectedMaterials({ kind: "all" }, "all")}>
+              Export ALL
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* Stats */}
       {stats && (
