@@ -43,7 +43,7 @@ services:
     #           + on-demand Stage Model Lifecycle Runner (batch ingestion & HITL
     #             keep-warm leases for kodex-layout-lora / kodex-vision-bbox-detector /
     #             kodex-tabular-lora / kodex-ocr-lora / kodex-breaks-lora)
-    image: ghcr.io/pakgrou-porg/ttrpg-ocr-console:${IMAGE_TAG:-0.2.123}
+    image: ghcr.io/pakgrou-porg/ttrpg-ocr-console:${IMAGE_TAG:-0.2.124}
     restart: unless-stopped
     ports:
       - "${HOST_PORT:-3000}:3000"
@@ -96,7 +96,7 @@ services:
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
 
       # ── Public app URL (required for Google OAuth redirect URI) ─────────────
-      APP_URL: ${APP_URL:-http://localhost:3000}
+      APP_URL: ${APP_URL:-https://kodex.pakgroup.org}
 
       # ── Pipeline workspace (mounted volume path inside container) ───────────
       PIPELINE_WORKSPACE: /app/workspace
@@ -156,9 +156,9 @@ networks:
 #   SERVICE_ROLE_KEY          Supabase service role JWT (from Supabase stack env)
 #
 # OPTIONAL (defaults shown):
-#   IMAGE_TAG                 0.2.123  ← NO "v" prefix (CI strips it; "v0.x.y" tag does not exist)
+#   IMAGE_TAG                 0.2.124  ← NO "v" prefix (CI strips it; "v0.x.y" tag does not exist)
 #   HOST_PORT                 3000
-#   APP_URL                   http://localhost:3000  (set to public URL for Google OAuth)
+#   APP_URL                   https://kodex.pakgroup.org  (live public URL; keep for OAuth redirect)
 #   ADMIN_EMAIL               (email auto-promoted to admin on every login)
 #   PIPELINE_WORKSPACE_HOST   /home/karlm/kodex  (host path mounted as /app/workspace)
 #   KODEX_PROMOTED_MODELS_DIR       /app/workspace/models/loras  (promoted stage LoRAs / detectors)
