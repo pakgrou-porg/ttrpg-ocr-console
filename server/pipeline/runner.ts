@@ -1,5 +1,6 @@
 import { execFile } from "child_process";
 import { selectOcrTrainingSource } from "./ocrTrainingSource";
+import { extractHitlReviewedLayout, extractHitlReviewedRegions } from "./hitlGuard";
 import { promisify } from "util";
 import { readFile, mkdir, readdir } from "fs/promises";
 import sharp from "sharp";
@@ -2095,7 +2096,17 @@ async function _runJob(jobId: number): Promise<number | null> {
       const layoutColumnHint = detectedDocColumns >= 2
         ? `Native PDF text whitespace analysis detected ${detectedDocColumns} columns on this page.`
         : undefined;
-      try {
+      // HITL guard: a page with human-reviewed layout_correction must never have
+      // its layoutMetadata silently overwritten by a layout re-run.
+      const hitlReviewedLayout = extractHitlReviewedLayout(existingOcr);
+      if (hitlReviewedLayout) {
+        console.warn(
+          `[Pipeline] Job ${jobId} p${pageNum} layout_analysis SKIPPED: page has HITL-reviewed ` +
+          `layout_correction — existing layoutMetadata preserved, classifier output NOT written.`,
+        );
+        layoutData = { ...layoutData, ...hitlReviewedLayout };
+        stagesCompletedSet.add("layout_analysis");
+      } else try {
         const r = await invokeStage(
           "layout_analysis",
           layoutContent,
@@ -2128,7 +2139,17 @@ async function _runJob(jobId: number): Promise<number | null> {
         { type: "text", text: "Identify all distinct content regions on this page. Reply with ONLY a JSON object — start with { and end with }." },
       ];
       const bboxContext = buildLayoutContextForBbox(layoutData, detectedDocColumns);
-      try {
+      // HITL guard: a page with human-reviewed regions_correction must never have
+      // its contentRegions silently overwritten by a bbox re-run.
+      const hitlReviewedRegions = extractHitlReviewedRegions(existingOcr);
+      if (hitlReviewedRegions) {
+        console.warn(
+          `[Pipeline] Job ${jobId} p${pageNum} bbox_detection SKIPPED: page has ${hitlReviewedRegions.length} ` +
+          `HITL-reviewed regions_correction — existing contentRegions preserved, detector output NOT written.`,
+        );
+        regions = hitlReviewedRegions;
+        stagesCompletedSet.add("bbox_detection");
+      } else try {
         const r = await invokeStage(
           "bbox_detection",
           bboxContent,
